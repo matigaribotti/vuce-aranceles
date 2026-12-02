@@ -17,7 +17,7 @@ from datetime import date, datetime, timezone
 import duckdb
 
 from vuce.config import SnapshotPaths
-from vuce.http import Fetched, VuceClient
+from vuce.http import EndpointDegradado, Fetched, VuceClient
 from vuce.raw import RawWriter, build_record
 
 log = logging.getLogger(__name__)
@@ -54,6 +54,7 @@ class Stats:
     saltados: int = 0
     segundos: float = 0.0
     incompleto: bool = False
+    degradado: bool = False
 
     def resumen(self) -> str:
         rate = self.ok / self.segundos if self.segundos else 0.0
@@ -212,10 +213,21 @@ async def run_tasks(
                     stats.agotado,
                 )
 
-    await _gather_bounded(worker, pending)
+    try:
+        await _gather_bounded(worker, pending)
+    except EndpointDegradado as exc:
+        stats.degradado = True
+        log.error("[%s] %s", endpoint, exc)
     fetch_log.flush()
     stats.segundos = time.monotonic() - started
-    stats.incompleto = agotado_el_tiempo
+    stats.incompleto = agotado_el_tiempo or stats.degradado
+    if stats.degradado:
+        log.warning(
+            "[%s] abandonado con %d requests pendientes para no insistir "
+            "contra un endpoint caido. Reejecutar el mismo comando lo retoma",
+            endpoint,
+            len(pending) - counter,
+        )
     if agotado_el_tiempo:
         restantes = len(pending) - counter
         log.warning(

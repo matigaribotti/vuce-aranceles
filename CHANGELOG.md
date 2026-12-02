@@ -9,6 +9,34 @@ Append-only. Ninguna entrada se reescribe.
 
 ---
 
+## 2026-12-02
+
+Corrida de `historicos` **bloqueada por el WAF a los 44 minutos**. No agrega
+datos nuevos al panel, pero corrige el modelo de riesgo del proyecto.
+
+- `historicos` bajo el snapshot `2026-12-01`: **6.500 de 33.037** posiciones
+  (19,7%), todas con status `ok`. Las 26.537 restantes quedan **no terminales**,
+  así que la reejecución las retoma sin volver a pedir las 6.500.
+- `vigencias` **no se reconstruyó**: con la serie retrospectiva incompleta,
+  rematerializar produciría intervalos que después hay que rehacer. El
+  warehouse queda como lo dejó el snapshot del 2026-12-01.
+
+### El bloqueo no es por volumen, es por tasa de error
+
+El 2026-12-01 bajamos 101.436 requests a 8 req/s en 3 h 32 m sin un solo 403.
+El 2026-12-02 bajamos 16.054 y nos bloquearon en 44 minutos. La diferencia está
+en los reintentos: ratio 1,00 contra 2,47. Detalle en
+[LIMITES_API.md](LIMITES_API.md) sección 0.
+
+Consecuencia para los datos: la serie retrospectiva de `historicos` se va a
+completar en varias corridas parciales, con días de distancia entre ellas, y
+cada posición va a tener su historia leída en una fecha distinta. El
+`fetched_at` de cada registro crudo lo preserva. Para una serie retrospectiva
+—donde el contenido es la historia pasada de la posición, no su estado de
+hoy— esto es inocuo, pero conviene tenerlo presente al auditar provenance.
+
+---
+
 ## 2026-12-01
 
 Primer snapshot que cierra el ciclo completo sin fallos. 101.436 requests,

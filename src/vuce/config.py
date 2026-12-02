@@ -53,13 +53,26 @@ MAX_CONCURRENCY = int(os.environ.get("VUCE_MAX_CONCURRENCY", "5"))
 REQUEST_TIMEOUT = float(os.environ.get("VUCE_REQUEST_TIMEOUT", "45"))
 MAX_ATTEMPTS = int(os.environ.get("VUCE_MAX_ATTEMPTS", "8"))
 
-# Circuit breaker. `/comex/intervenciones/posicion` se degrada bajo uso
-# sostenido: devuelve 500 para todas las posiciones y se recupera solo a los
-# ~75 s (RECON.md seccion 7). Reintentar request por request no sirve, porque
-# la caida es global y los 5 slots concurrentes martillan un endpoint muerto.
-# Ante una racha de 5xx se frena todo el cliente y se espera el enfriamiento.
+# Circuit breaker. `/comex/intervenciones/posicion` y `/posiciones/historicos`
+# se degradan bajo uso sostenido: devuelven 500 para todas las posiciones y se
+# recuperan solos (RECON.md seccion 7). Reintentar request por request no
+# sirve, porque la caida es global y los slots concurrentes martillan un
+# endpoint muerto. Ante una racha de 5xx se frena todo el cliente.
 BREAKER_UMBRAL = int(os.environ.get("VUCE_BREAKER_UMBRAL", "8"))
 BREAKER_ENFRIAMIENTO = float(os.environ.get("VUCE_BREAKER_ENFRIAMIENTO", "90"))
+
+# El enfriamiento fijo no alcanzaba: el 2026-12-02 el breaker se abrio 27 veces
+# en 44 minutos contra `historicos` y la corrida siguio insistiendo hasta que el
+# WAF nos devolvio un 403. El enfriamiento ahora escala, y tras
+# BREAKER_MAX_APERTURAS aperturas consecutivas se abandona el endpoint en vez
+# de seguir golpeandolo: 27 aperturas son la senal de que el endpoint esta
+# caido, no degradado. Se vuelve a cero tras BREAKER_RECUPERACION exitos.
+BREAKER_FACTOR = float(os.environ.get("VUCE_BREAKER_FACTOR", "2"))
+BREAKER_ENFRIAMIENTO_MAX = float(
+    os.environ.get("VUCE_BREAKER_ENFRIAMIENTO_MAX", "600")
+)
+BREAKER_MAX_APERTURAS = int(os.environ.get("VUCE_BREAKER_MAX_APERTURAS", "4"))
+BREAKER_RECUPERACION = int(os.environ.get("VUCE_BREAKER_RECUPERACION", "200"))
 
 # Techo de requests por segundo para todo el cliente. La concurrencia sola no
 # alcanza: con 5 slots y respuestas de 150 ms se llega a ~50 req/s, mas del

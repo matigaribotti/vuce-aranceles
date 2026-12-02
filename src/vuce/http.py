@@ -27,6 +27,10 @@ from tenacity import (
 from vuce.auth import TokenManager
 from vuce.config import (
     BREAKER_ENFRIAMIENTO,
+    BREAKER_ENFRIAMIENTO_MAX,
+    BREAKER_FACTOR,
+    BREAKER_MAX_APERTURAS,
+    BREAKER_RECUPERACION,
     BREAKER_UMBRAL,
     MAX_ATTEMPTS,
     MAX_CONCURRENCY,
@@ -72,6 +76,17 @@ class BloqueoIP(RuntimeError):
     tras un volumen sostenido. Reintentar empeora las cosas, y marcar la
     request como fallo permanente seria peor todavia, porque al reanudar se
     saltearia para siempre. La corrida se aborta entera.
+    """
+
+
+class EndpointDegradado(RuntimeError):
+    """El endpoint acumulo demasiadas aperturas consecutivas del breaker.
+
+    Distinto de `BloqueoIP`: la IP sigue habilitada y los otros endpoints
+    responden, pero este esta caido y no se recupera entre enfriamientos.
+    Seguir insistiendo no consigue datos y si consigue un 403 del WAF, que es
+    exactamente como perdimos el acceso el 2026-12-02. Se abandona el endpoint
+    dejando lo pendiente como no terminal, asi la reejecucion lo retoma.
     """
 
 
@@ -128,6 +143,8 @@ class VuceClient:
         self._limitador = LimitadorDeTasa(max_rps)
         self._rachas_5xx = 0
         self._pausa_hasta = 0.0
+        self._aperturas_seguidas = 0
+        self._exitos_desde_apertura = 0
         self._breaker_lock = asyncio.Lock()
         self.stats: dict[str, int] = {}
 
@@ -151,27 +168,61 @@ class VuceClient:
             await asyncio.sleep(min(restante, 5.0))
 
     async def _registrar_5xx(self) -> None:
-        """Abre el breaker cuando la racha de 5xx indica caida del endpoint."""
+        """Abre el breaker cuando la racha de 5xx indica caida del endpoint.
+
+        El enfriamiento escala con cada apertura consecutiva, y pasado
+        `BREAKER_MAX_APERTURAS` se abandona el endpoint.
+        """
         async with self._breaker_lock:
             self._rachas_5xx += 1
             if self._rachas_5xx < BREAKER_UMBRAL:
                 return
             if time.monotonic() < self._pausa_hasta:
                 return
-            self._pausa_hasta = time.monotonic() + BREAKER_ENFRIAMIENTO
+            self._aperturas_seguidas += 1
+            self._exitos_desde_apertura = 0
             self._rachas_5xx = 0
+            if self._aperturas_seguidas > BREAKER_MAX_APERTURAS:
+                self._count("endpoint_degradado")
+                raise EndpointDegradado(
+                    f"El breaker se abrio {self._aperturas_seguidas} veces "
+                    "consecutivas sin que el endpoint se recupere. Se abandona: "
+                    "lo pendiente queda como no terminal y la reejecucion lo "
+                    "retoma."
+                )
+            enfriamiento = min(
+                BREAKER_ENFRIAMIENTO
+                * BREAKER_FACTOR ** (self._aperturas_seguidas - 1),
+                BREAKER_ENFRIAMIENTO_MAX,
+            )
+            self._pausa_hasta = time.monotonic() + enfriamiento
             self._count("breaker_abierto")
             log.warning(
-                "Circuit breaker abierto tras %d respuestas 5xx seguidas: "
-                "se pausan todas las requests %.0f s",
+                "Circuit breaker abierto (%d/%d) tras %d respuestas 5xx "
+                "seguidas: se pausan todas las requests %.0f s",
+                self._aperturas_seguidas,
+                BREAKER_MAX_APERTURAS,
                 BREAKER_UMBRAL,
-                BREAKER_ENFRIAMIENTO,
+                enfriamiento,
             )
 
     async def _registrar_exito(self) -> None:
-        if self._rachas_5xx:
-            async with self._breaker_lock:
-                self._rachas_5xx = 0
+        if not (self._rachas_5xx or self._aperturas_seguidas):
+            return
+        async with self._breaker_lock:
+            self._rachas_5xx = 0
+            if not self._aperturas_seguidas:
+                return
+            self._exitos_desde_apertura += 1
+            if self._exitos_desde_apertura < BREAKER_RECUPERACION:
+                return
+            log.info(
+                "Endpoint recuperado: %d exitos seguidos desde la ultima "
+                "apertura del breaker",
+                self._exitos_desde_apertura,
+            )
+            self._aperturas_seguidas = 0
+            self._exitos_desde_apertura = 0
 
     async def get(self, path: str) -> Fetched:
         url = f"{VUCE_BASE_URL}{path}"
@@ -217,7 +268,7 @@ class VuceClient:
 
         try:
             response = await retrying(_attempt)
-        except BloqueoIP:
+        except (BloqueoIP, EndpointDegradado):
             raise
         except RetryError as exc:
             last = exc.last_attempt.exception()

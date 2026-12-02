@@ -1,20 +1,37 @@
 # RECON.md — Fase 1, reconocimiento
 
-> **Corrección posterior (2026-09-10, tras la primera corrida real).**
-> Dos conclusiones de este documento resultaron equivocadas al pasar de ~20.000
-> requests de reconocimiento a ~105.000 de corrida real:
+> **Corrección posterior (2026-12-02, tras tres corridas reales).**
+> Este encabezado reemplaza una corrección anterior del 2026-09-10 que
+> atribuía el bloqueo al **volumen acumulado**. Con un caso más de evidencia,
+> esa explicación es falsa.
 >
-> 1. **"No observé rate limiting en ningún momento"** (§7). El límite existe:
->    se aplica por volumen acumulado y se manifiesta como un **bloqueo de IP con
->    HTTP 403 del WAF**, sin ningún 429 previo. Nos bloqueó tras ~105.000
->    requests en ~1 h 30 m.
-> 2. **La estimación de tiempo de `intervenciones`** (§6) se equivocó por un
->    factor de 4. El endpoint tiene un techo medido de **1,9 req/s** que no
->    depende de la concurrencia: un pase completo son ~9 h 40 m, no ~2 h 20 m.
+> 1. **"No observé rate limiting en ningún momento"** (§7) sigue siendo cierto
+>    en lo literal: no existe el 429. Existe un **403 del WAF**, y lo que lo
+>    dispara **no es el volumen, es la tasa de error.** Las tres corridas:
 >
-> Todo lo demás —el mapa de endpoints, el esquema, el universo de 33.036
-> posiciones, la divergencia base vs. efectiva— se confirmó en la corrida real.
-> Los números medidos y el procedimiento corregido están en
+>    | fecha | requests | intentos/fila | resultado |
+>    |---|---:|---:|---|
+>    | 2026-09-10 `intervenciones` + `historicos` | ~105.000 | 3,8–4,1 | **403** |
+>    | 2026-12-01 `tree`+`tributaciones`+`preferencias` | 101.436 | **1,00** | sin bloqueo |
+>    | 2026-12-02 `historicos` | 16.054 | 2,47 | **403 a los 44 min** |
+>
+>    101.436 requests limpias no molestaron a nadie. 16.054 con reintentos nos
+>    costaron el acceso en 44 minutos. El volumen de la corrida que **no**
+>    bloqueó es 6,3 veces el de la que sí.
+> 2. **El "techo de 1,9 req/s" de `intervenciones`** (§6 y la corrección
+>    anterior) **no es un límite del servidor: era nuestro propio circuit
+>    breaker.** El 2026-12-02 `historicos` midió 2,4 req/s con el breaker
+>    abriéndose 27 veces en 44 minutos. Descontadas las pausas, el endpoint
+>    nunca impuso un techo. La estimación de ~9 h 40 m para un pase completo
+>    de `intervenciones` queda sin fundamento.
+> 3. **`/posiciones/historicos` se degrada igual que
+>    `/comex/intervenciones/posicion`.** §7 solo documentaba el segundo. Son los
+>    dos únicos endpoints que devuelven 5xx bajo uso sostenido, y son
+>    exactamente los dos que nos hicieron ganar un 403.
+>
+> Todo lo demás —el mapa de endpoints, el esquema, el universo de posiciones,
+> la divergencia base vs. efectiva— se confirmó en las corridas reales. Los
+> números medidos y el procedimiento corregido están en
 > [LIMITES_API.md](LIMITES_API.md).
 
 Fecha de reconocimiento: **2026-09-10**

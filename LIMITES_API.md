@@ -1,15 +1,102 @@
 # Límites operativos de la API de VUCE
 
-Lo que aprendimos empujando la API de verdad, el **2026-09-10**, y el
-procedimiento para completar la descarga de intervenciones que quedó pendiente.
+Lo que aprendimos empujando la API de verdad, en tres corridas: **2026-09-10**,
+**2026-12-01** y **2026-12-02**.
 
-Este documento corrige dos conclusiones de [RECON.md](RECON.md) que resultaron
-equivocadas al pasar de un reconocimiento de ~20.000 requests a una corrida real
-de ~105.000.
+Las secciones 1 y 2 son de la primera corrida y **quedaron superadas**: están
+abajo tal cual se escribieron, porque muestran qué creíamos con un solo caso de
+evidencia, pero el modelo correcto es el de la sección 0.
+
+---
+
+## 0. Qué dispara el bloqueo: la tasa de error, no el volumen
+
+Tres corridas, y la variable que las separa no es el tamaño.
+
+| fecha | endpoints | requests | intentos/fila | resultado |
+|---|---|---:|---:|---|
+| 2026-09-10 | `intervenciones`, `historicos` | ~105.000 | 3,8–4,1 | **403 a la ~1 h 30 m** |
+| 2026-12-01 | `tree`, `tributaciones`, `preferencias` | 101.436 | **1,00** | sin bloqueo, 3 h 32 m |
+| 2026-12-02 | `historicos` | 16.054 | 2,47 | **403 a los 44 min** |
+
+**La corrida que no bloqueó es 6,3 veces más grande que la que sí.** 101.436
+requests limpias a 8 req/s durante tres horas y media no produjeron ni un 403.
+16.054 requests con 2,47 intentos por fila lo produjeron en 44 minutos.
+
+El `fetch_log` guarda `attempts` por fila, así que la métrica es verificable:
+
+```sql
+SELECT snapshot_date, endpoint, COUNT(*) filas, SUM(attempts) intentos,
+       ROUND(SUM(attempts)*1.0/COUNT(*), 2) ratio
+FROM fetch_log GROUP BY 1, 2 ORDER BY ratio DESC;
+```
+
+Los cinco endpoints se parten en dos grupos sin zona gris: `tree`,
+`tributaciones` y `preferencias` dan ratio **1,00** y nunca bloquearon;
+`historicos` e `intervenciones` dan **2,47 a 4,07** y bloquearon las dos veces
+que se corrieron.
+
+### Por qué pasa
+
+`/posiciones/historicos` y `/comex/intervenciones/posicion` se degradan bajo uso
+sostenido y devuelven 5xx para *todas* las posiciones. Ante eso, el cliente
+reintentaba con `MAX_ATTEMPTS=8`, de modo que cada posición podía emitir hasta
+ocho requests. El circuit breaker amortiguaba —8 fallas seguidas, 90 s de
+pausa— pero su enfriamiento era **fijo y no se rendía nunca**: el 2026-12-02 se
+abrió **27 veces en 44 minutos**, un ciclo cada 98 segundos, insistiendo contra
+un endpoint que no se recuperaba.
+
+El resultado es un patrón de tráfico con ~60% de respuestas de error, que es
+exactamente lo que un WAF busca. No nos bloquearon por pedir mucho: nos
+bloquearon por insistir.
+
+### El "techo de 1,9 req/s" no existía
+
+La sección 2 concluye que `intervenciones` tiene un techo de 1,9 req/s
+independiente de la concurrencia. **Era nuestro propio breaker.** El 2026-12-02
+`historicos` midió 2,4 req/s con el breaker abriéndose cada 98 segundos: si se
+descuentan las pausas, el endpoint responde a la tasa que se le pida. La
+estimación de ~9 h 40 m para un pase completo de `intervenciones`, y los cuatro
+tramos del workflow mensual que se diseñaron para esquivarla, no tienen
+fundamento.
+
+### Qué se cambió en el código
+
+El breaker ahora **escala y se rinde** (`src/vuce/http.py`):
+
+- Enfriamiento escalado por apertura consecutiva: 90 s, 180 s, 360 s, 600 s
+  (`BREAKER_FACTOR`, topeado en `BREAKER_ENFRIAMIENTO_MAX`).
+- Tras `BREAKER_MAX_APERTURAS` aperturas consecutivas (4) se levanta
+  `EndpointDegradado` y **se abandona el endpoint**. Lo pendiente queda como no
+  terminal, así que la reejecución lo retoma; los otros endpoints de la misma
+  corrida siguen normalmente. Es distinto de `BloqueoIP`, que aborta todo.
+- El contador vuelve a cero tras `BREAKER_RECUPERACION` éxitos seguidos (200),
+  para que una degradación transitoria no acumule hacia el abandono.
+
+Con esta lógica, la corrida del 2026-12-02 habría cortado a los ~20 minutos tras
+~1.500 requests desperdiciadas, en vez de 44 minutos y ~9.500.
+
+### Presupuesto corregido
+
+Lo que importa no es cuántas requests mandás, es cuántas fallan.
+
+- **`tree`, `tributaciones`, `preferencias`:** 101.436 en una jornada están
+  verificadas como seguras a 8 req/s. El snapshot semanal se puede correr desde
+  una IP residencial sin reparos.
+- **`historicos`, `intervenciones`, `normativa`:** son el riesgo real, por su
+  tasa de error, no por su tamaño. Correrlos desde una IP que importe es la
+  decisión equivocada: van a IP de datacenter, o se aceptan cortes.
+- **Regla operativa:** si el ratio `intentos/filas` de un endpoint pasa de
+  ~1,2 durante una corrida, el riesgo ya no es el volumen que falta, es el que
+  ya se mandó.
 
 ---
 
 ## 1. Hay bloqueo por IP, y no avisa
+
+> **SUPERADA por la sección 0.** Esta sección atribuye el bloqueo al volumen
+> acumulado. Con la corrida del 2026-12-01 —101.436 requests sin bloqueo— esa
+> conclusión quedó refutada. Se conserva como registro.
 
 **El hallazgo más importante, y el que más cambia el diseño.**
 
@@ -76,6 +163,10 @@ Si sigue en 403, esperar otras 24 h. No automatizar reintentos contra un 403.
 ---
 
 ## 2. El endpoint de intervenciones tiene un techo duro
+
+> **SUPERADA por la sección 0.** El techo de 1,9 req/s era el circuit breaker
+> propio, no el servidor. El procedimiento en cuatro tramos de la sección 4 se
+> diseñó alrededor de este error. Se conserva como registro.
 
 `/comex/intervenciones/posicion` se degrada bajo uso sostenido: devuelve
 HTTP 500 para *todas* las posiciones y se recupera solo. Esto ya estaba en
