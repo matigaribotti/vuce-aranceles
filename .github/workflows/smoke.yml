@@ -1,0 +1,70 @@
+name: Smoke (acceso desde IP de datacenter)
+
+# La pregunta abierta desde RECON.md seccion 7: el host responde desde
+# datacenter, pero esa prueba nunca incluyo el `POST /auth/generate`. Sin token
+# no hay pipeline, asi que este job de 30 segundos decide si todo el plan de
+# correr desde Actions es viable.
+#
+# `vuce smoke` pide el token y consulta tres endpoints distintos. No toca el
+# warehouse ni escribe nada.
+
+on:
+  workflow_dispatch:
+    inputs:
+      medir_historicos:
+        description: "Ademas, medir la tasa real de /posiciones/historicos (200 requests)"
+        type: boolean
+        default: false
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -e .
+
+      - name: IP y region del runner
+        # La IP es de GitHub, no del autor. Sirve para correlacionar si en
+        # algun momento el WAF empieza a bloquear rangos de Azure.
+        run: |
+          curl -s --max-time 10 https://api.ipify.org || echo "(sin salida)"
+          echo
+
+      - name: Token y tres endpoints
+        env:
+          VUCE_CONTACT_EMAIL: ${{ vars.VUCE_CONTACT_EMAIL }}
+        run: vuce smoke
+
+      # Mide lo que la seccion 0 de LIMITES_API.md dejo sin resolver: la tasa
+      # real de un endpoint que se degrada, sin el breaker enmascarandola. Con
+      # el breaker nuevo, si el endpoint esta caido esto abandona solo.
+      - name: Tasa real de historicos
+        if: ${{ inputs.medir_historicos }}
+        env:
+          VUCE_CONTACT_EMAIL: ${{ vars.VUCE_CONTACT_EMAIL }}
+        run: |
+          vuce init
+          vuce snapshot --only historicos --chapters 01 --max-minutes 5
+          python - <<'PY'
+          import duckdb
+          con = duckdb.connect("data/warehouse.duckdb", read_only=True)
+          filas = con.execute(
+              "SELECT COUNT(*), SUM(attempts), MIN(ts), MAX(ts) "
+              "FROM fetch_log WHERE endpoint='historicos'"
+          ).fetchone()
+          n, intentos, desde, hasta = filas
+          if not n:
+              print("Sin filas: el endpoint no respondio nada")
+              raise SystemExit(0)
+          seg = (hasta - desde).total_seconds() or 1
+          print(f"filas={n}  intentos={intentos}  ratio={intentos/n:.2f}")
+          print(f"tasa={n/seg:.2f} req/s en {seg:.0f}s")
+          print("VEREDICTO: " + ("ratio sano, el endpoint aguanta"
+                                 if intentos / n < 1.2 else
+                                 "ratio alto, el endpoint se degrada igual que desde casa"))
+          PY
