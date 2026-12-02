@@ -1,0 +1,320 @@
+"""Validacion de un snapshot.
+
+Reporta cobertura, fallas, alicuotas fuera de rango y altas/bajas de
+posiciones respecto del snapshot previo. Los resultados quedan en la tabla
+`validaciones` y se devuelven para el reporte en Markdown.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from datetime import date, datetime, timezone
+
+import duckdb
+
+from vuce.config import OPERACIONES
+
+log = logging.getLogger(__name__)
+
+OK = "ok"
+WARNING = "warning"
+ERROR = "error"
+
+# Una alicuota ad valorem fuera de [0, 100] es un error de datos o de parseo.
+ALICUOTAS_ACOTADAS = (
+    "derecho_importacion_extrazona",
+    "derecho_importacion_intrazona",
+    "arancel_externo_comun",
+    "derecho_exportacion",
+    "tasa_estadistica",
+    "reintegro_extrazona",
+    "reintegro_intrazona",
+    "iva",
+    "iva_adicional",
+    "percepcion_ganancias",
+    "percepcion_iibb",
+)
+
+
+@dataclass
+class Chequeo:
+    nombre: str
+    severidad: str
+    valor: str
+    detalle: str
+
+
+def _cobertura(
+    connection: duckdb.DuckDBPyConnection, snapshot_date: date, universo: int
+) -> list[Chequeo]:
+    chequeos: list[Chequeo] = []
+    filas = connection.execute(
+        """
+        SELECT endpoint,
+               count(*) FILTER (WHERE status = 'ok')          AS ok,
+               count(*) FILTER (WHERE status = 'permanente')  AS permanente,
+               count(*) FILTER (WHERE status = 'agotado')     AS agotado
+        FROM fetch_log WHERE snapshot_date = ?
+        GROUP BY endpoint ORDER BY endpoint
+        """,
+        [snapshot_date],
+    ).fetchall()
+    if not filas:
+        return [
+            Chequeo("cobertura", ERROR, "0", "No hay ninguna request registrada en fetch_log")
+        ]
+
+    esperado = {
+        "tributaciones": universo * len(OPERACIONES),
+        "intervenciones": universo * len(OPERACIONES),
+        "historicos": universo,
+    }
+    for endpoint, ok, permanente, agotado in filas:
+        total_esperado = esperado.get(str(endpoint))
+        if total_esperado:
+            pct = 100.0 * ok / total_esperado
+            severidad = OK if pct >= 99.5 else (WARNING if pct >= 95.0 else ERROR)
+            detalle = (
+                f"{ok}/{total_esperado} exitosas; "
+                f"{permanente} con error permanente, {agotado} con reintentos agotados"
+            )
+            chequeos.append(
+                Chequeo(f"cobertura_{endpoint}", severidad, f"{pct:.2f}%", detalle)
+            )
+        else:
+            chequeos.append(
+                Chequeo(
+                    f"cobertura_{endpoint}",
+                    OK if agotado == 0 else WARNING,
+                    str(ok),
+                    f"{ok} exitosas, {permanente} permanentes, {agotado} agotadas",
+                )
+            )
+    return chequeos
+
+
+def _fallas(
+    connection: duckdb.DuckDBPyConnection, snapshot_date: date
+) -> list[Chequeo]:
+    filas = connection.execute(
+        """
+        SELECT endpoint, http_code, count(*) AS n,
+               min(posicion_sim) AS ejemplo_min, max(posicion_sim) AS ejemplo_max
+        FROM fetch_log
+        WHERE snapshot_date = ? AND status <> 'ok'
+        GROUP BY endpoint, http_code ORDER BY n DESC
+        """,
+        [snapshot_date],
+    ).fetchall()
+    if not filas:
+        return [Chequeo("posiciones_fallidas", OK, "0", "Ninguna request quedo sin resolver")]
+    chequeos = []
+    for endpoint, http_code, n, ejemplo_min, ejemplo_max in filas:
+        severidad = WARNING if int(http_code) == 400 else ERROR
+        chequeos.append(
+            Chequeo(
+                f"fallas_{endpoint}_http{http_code}",
+                severidad,
+                str(n),
+                f"HTTP {http_code} en {n} requests de `{endpoint}` "
+                f"(ej. {ejemplo_min} .. {ejemplo_max})",
+            )
+        )
+    return chequeos
+
+
+def _rango_alicuotas(
+    connection: duckdb.DuckDBPyConnection, snapshot_date: date
+) -> list[Chequeo]:
+    chequeos: list[Chequeo] = []
+    total = 0
+    for columna in ALICUOTAS_ACOTADAS:
+        filas = connection.execute(
+            f"""
+            SELECT posicion_sim, operacion, {columna}
+            FROM snapshots
+            WHERE fecha_snapshot = ?
+              AND {columna} IS NOT NULL
+              AND ({columna} < 0 OR {columna} > 100)
+            ORDER BY abs({columna}) DESC LIMIT 5
+            """,
+            [snapshot_date],
+        ).fetchall()
+        if not filas:
+            continue
+        cuenta = connection.execute(
+            f"SELECT count(*) FROM snapshots WHERE fecha_snapshot = ? "
+            f"AND {columna} IS NOT NULL AND ({columna} < 0 OR {columna} > 100)",
+            [snapshot_date],
+        ).fetchone()[0]
+        total += int(cuenta)
+        ejemplos = ", ".join(f"{p} ({o}) = {v}" for p, o, v in filas)
+        chequeos.append(
+            Chequeo(
+                f"rango_{columna}",
+                ERROR,
+                str(cuenta),
+                f"{cuenta} valores fuera de [0, 100]. Ejemplos: {ejemplos}",
+            )
+        )
+    if total == 0:
+        chequeos.append(
+            Chequeo("rango_alicuotas", OK, "0", "Todas las alicuotas ad valorem en [0, 100]")
+        )
+    return chequeos
+
+
+def _altas_bajas(
+    connection: duckdb.DuckDBPyConnection, snapshot_date: date
+) -> list[Chequeo]:
+    previo = connection.execute(
+        "SELECT max(fecha_snapshot) FROM nomenclador WHERE fecha_snapshot < ?",
+        [snapshot_date],
+    ).fetchone()
+    if not previo or previo[0] is None:
+        return [
+            Chequeo(
+                "altas_bajas",
+                OK,
+                "-",
+                "Primer snapshot: no hay con que comparar el nomenclador",
+            )
+        ]
+    fecha_previa = previo[0]
+    altas = connection.execute(
+        "SELECT count(*) FROM nomenclador WHERE fecha_snapshot = ? AND evento = 'alta'",
+        [snapshot_date],
+    ).fetchone()[0]
+    bajas = connection.execute(
+        "SELECT count(*) FROM nomenclador WHERE fecha_snapshot = ? AND evento = 'baja'",
+        [snapshot_date],
+    ).fetchone()[0]
+    severidad = OK if (altas + bajas) < 500 else WARNING
+    return [
+        Chequeo(
+            "altas_bajas",
+            severidad,
+            f"{altas} altas / {bajas} bajas",
+            f"Respecto del snapshot del {fecha_previa}",
+        )
+    ]
+
+
+def _uniformidad_preferencias(
+    connection: duckdb.DuckDBPyConnection, snapshot_date: date
+) -> list[Chequeo]:
+    """Las preferencias se piden a nivel NCM8 asumiendo que son uniformes entre
+    las SIM de ese NCM8. El supuesto se verifico en el reconocimiento
+    (150/150 grupos); esto re-chequea que siga valiendo."""
+    filas = connection.execute(
+        """
+        SELECT count(*) FROM (
+            SELECT posicion_ncm8, operacion, count(DISTINCT posicion_sim) AS sims,
+                   count(*) / nullif(count(DISTINCT posicion_sim), 0) AS por_sim
+            FROM preferencias WHERE fecha_snapshot = ?
+            GROUP BY posicion_ncm8, operacion
+            HAVING count(*) % nullif(count(DISTINCT posicion_sim), 0) <> 0
+        )
+        """,
+        [snapshot_date],
+    ).fetchone()
+    desparejos = int(filas[0]) if filas else 0
+    return [
+        Chequeo(
+            "preferencias_replicadas",
+            OK if desparejos == 0 else WARNING,
+            str(desparejos),
+            "Grupos NCM8 cuya replicacion a posiciones SIM quedo despareja",
+        )
+    ]
+
+
+def _divergencia_arca(
+    connection: duckdb.DuckDBPyConnection, snapshot_date: date
+) -> list[Chequeo]:
+    """ARCA publica el AEC base y VUCE el efectivamente aplicado. Que difieran
+    es lo esperado; se reporta la magnitud para poder seguirla en el tiempo."""
+    fila = connection.execute(
+        """
+        SELECT count(*) FROM snapshots
+        WHERE fecha_snapshot = ? AND operacion = 'I'
+          AND arancel_externo_comun_base IS NOT NULL
+          AND derecho_importacion_extrazona IS NOT NULL
+          AND abs(arancel_externo_comun_base - derecho_importacion_extrazona) > 1e-9
+        """,
+        [snapshot_date],
+    ).fetchone()
+    n = int(fila[0]) if fila else 0
+    return [
+        Chequeo(
+            "divergencia_arca_vuce",
+            OK,
+            str(n),
+            "Posiciones donde el arancel aplicado por VUCE difiere del AEC base de ARCA "
+            "(esperado: la diferencia es el objeto de estudio, no un error)",
+        )
+    ]
+
+
+def _corte_de_fuente_vigencias(
+    connection: duckdb.DuckDBPyConnection,
+) -> list[Chequeo]:
+    """`/posiciones/historicos/` publica alicuotas base, igual que ARCA. El
+    primer intervalo con `fuente_vigencia = 'snapshots'` puede mostrar un salto
+    que es cambio de fuente y no cambio de politica."""
+    fila = connection.execute(
+        """
+        SELECT count(*) FROM vigencias v
+        WHERE v.fuente_vigencia = 'snapshots'
+          AND EXISTS (
+              SELECT 1 FROM vigencias p
+              WHERE p.posicion_sim = v.posicion_sim AND p.operacion = v.operacion
+                AND p.valid_to = v.valid_from AND p.fuente_vigencia = 'historicos'
+          )
+        """
+    ).fetchone()
+    n = int(fila[0]) if fila else 0
+    return [
+        Chequeo(
+            "corte_historicos_snapshots",
+            OK if n == 0 else WARNING,
+            str(n),
+            "Intervalos que nacen en el corte entre la serie retrospectiva (alicuotas "
+            "base) y los snapshots propios (alicuotas efectivas). Filtrar por "
+            "`fuente_vigencia` antes de interpretarlos como cambios de politica",
+        )
+    ]
+
+
+def validar(
+    connection: duckdb.DuckDBPyConnection, snapshot_date: date, universo: int
+) -> list[Chequeo]:
+    chequeos: list[Chequeo] = []
+    chequeos += _cobertura(connection, snapshot_date, universo)
+    chequeos += _fallas(connection, snapshot_date)
+    chequeos += _rango_alicuotas(connection, snapshot_date)
+    chequeos += _altas_bajas(connection, snapshot_date)
+    chequeos += _uniformidad_preferencias(connection, snapshot_date)
+    chequeos += _divergencia_arca(connection, snapshot_date)
+    chequeos += _corte_de_fuente_vigencias(connection)
+
+    connection.execute("DELETE FROM validaciones WHERE fecha_snapshot = ?", [snapshot_date])
+    ahora = datetime.now(timezone.utc)
+    connection.executemany(
+        "INSERT INTO validaciones VALUES (?, ?, ?, ?, ?, ?)",
+        [
+            (snapshot_date, c.nombre, c.severidad, c.valor, c.detalle, ahora)
+            for c in chequeos
+        ],
+    )
+    connection.commit()
+    return chequeos
+
+
+def peor_severidad(chequeos: list[Chequeo]) -> str:
+    if any(c.severidad == ERROR for c in chequeos):
+        return ERROR
+    if any(c.severidad == WARNING for c in chequeos):
+        return WARNING
+    return OK

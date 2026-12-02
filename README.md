@@ -1,0 +1,294 @@
+# Panel de aranceles argentinos por posición SIM
+
+Dataset reproducible y con dimensión temporal del tratamiento arancelario y
+tributario que Argentina aplica a cada posición SIM de 11 dígitos, para
+importación y exportación. Corre periódicamente y acumula historia.
+
+- **Universo:** 33.036 posiciones SIM activas (al 2026-09-10).
+- **Granularidad:** posición SIM + letra verificadora (`1701.14.00.000K`), con
+  `posicion_ncm8` como columna derivada para agregaciones.
+- **Fuentes:** VUCE (API JSON) para el tratamiento efectivo; ARCA (Arancel
+  Integrado) para el universo y las alícuotas base.
+
+El reconocimiento previo, con la evidencia detrás de cada decisión de diseño,
+está en [RECON.md](RECON.md). La definición de cada variable y su fuente legal,
+en [DATA_DICTIONARY.md](DATA_DICTIONARY.md). Los límites reales de la API
+—incluido el bloqueo por IP— y el trabajo pendiente, en
+[LIMITES_API.md](LIMITES_API.md).
+
+---
+
+## Instalación
+
+Requiere Python 3.11 o superior.
+
+```bash
+python3.11 -m venv .venv
+```
+
+```bash
+.venv/bin/pip install -e .
+```
+
+En Windows: `py -3.11 -m venv .venv` y después `.venv\Scripts\pip install -e .`
+
+Dependencias: `httpx`, `tenacity`, `polars`, `duckdb`. Nada más.
+
+> **Nota sobre la versión de Python.** El código se desarrolló y probó con
+> 3.12.13 porque esta máquina no tiene 3.11 instalado. No usa sintaxis
+> posterior a 3.11 y los workflows de CI corren sobre 3.11.
+
+---
+
+## Uso
+
+Antes de la primera corrida larga, verificá que la API responda desde donde
+vayas a correr:
+
+```bash
+.venv/bin/vuce smoke
+```
+
+Corrida completa de punta a punta:
+
+```bash
+.venv/bin/vuce run
+```
+
+Eso encadena: snapshot, parseo, normativa (deltas), vigencias, exports y reporte.
+
+### Comandos individuales
+
+| Comando | Qué hace |
+|---|---|
+| `vuce init` | Crea el warehouse y sus tablas |
+| `vuce smoke` | Verifica que la API responda desde esta máquina |
+| `vuce snapshot` | Descarga un snapshot. **Reanudable** |
+| `vuce parse` | Reconstruye las tablas derivadas desde `data/raw/` |
+| `vuce normativa` | Norma fundante: `--full` para backfill, sin flag para deltas |
+| `vuce vigencias` | Reconstruye la tabla `vigencias` |
+| `vuce validate` | Valida el snapshot |
+| `vuce report` | Escribe `reports/YYYY-MM-DD.md` |
+| `vuce export` | Escribe parquet y csv en `data/out/` |
+| `vuce run` | Todo lo anterior en orden |
+
+Flags útiles en casi todos: `--date YYYY-MM-DD`, `--chapters 17` o
+`--chapters 01-10,84`, `--verbose`.
+
+Para probar sin bajar 33.000 posiciones:
+
+```bash
+.venv/bin/vuce run --chapters 17 --intervenciones si --historicos
+```
+
+### Primera corrida (backfill)
+
+En este orden:
+
+```bash
+.venv/bin/vuce snapshot --intervenciones si --historicos
+```
+
+```bash
+.venv/bin/vuce parse && .venv/bin/vuce normativa --full && .venv/bin/vuce vigencias
+```
+
+```bash
+.venv/bin/vuce validate && .venv/bin/vuce report && .venv/bin/vuce export
+```
+
+El `--historicos` trae la serie retrospectiva de VUCE y siembra `vigencias`
+con historia real desde 2021, en vez de empezar de cero.
+
+---
+
+## Tiempo esperado por corrida
+
+Concurrencia 5, que es el límite que nos autoimponemos contra un sitio público.
+
+### Medido
+
+| Componente | Requests | Tiempo | Tasa |
+|---|---:|---:|---:|
+| Zip de ARCA | 1 | 2 s | — |
+| Crawl del árbol (universo completo) | 14.357 | **641 s** | 22,4 req/s |
+
+El crawl del árbol se corrió completo, de punta a punta: 14.357 requests, cero
+errores, cero HTTP 429.
+
+### Proyectado
+
+Extrapolado de las tasas medidas por endpoint durante el reconocimiento. Es una
+estimación, no una medición.
+
+| Corrida | Requests | Tiempo estimado | Crudo |
+|---|---:|---:|---:|
+| **Semanal** (árbol + tributaciones + preferencias) | ~101.400 | **1 h 30 m – 1 h 50 m** | ~430 MB |
+| **Mensual** (solo intervenciones) | ~66.100 | **~9 h 40 m**, en 4 tramos | ~1,35 GB |
+| Backfill de históricos (una vez) | 33.036 | ~30 m | ~40 MB |
+| Backfill de normativa (una vez) | ~280.000 | **1 h 30 m – 2 h** | ~300 MB |
+
+Comprimido, el snapshot semanal ocupa ~45 MB y el mensual ~130 MB.
+
+> **Las intervenciones tienen un techo medido de 1,9 req/s** que no depende de
+> la concurrencia: el endpoint se cae cada ~200 requests y se recupera solo.
+> Un pase completo son ~9 h 40 m y no entra en un job de GitHub Actions, por eso
+> el workflow mensual corre en cuatro tramos. Ver [LIMITES_API.md](LIMITES_API.md).
+
+> El backfill de normativa resultó bastante más barato de lo estimado en
+> RECON.md (donde se proyectaron ~7 h): las respuestas de `obtenerCluster` son
+> chicas y se midieron entre 74 y 105 req/s. Aun así la cifra de arriba es
+> conservadora porque esas mediciones fueron sobre lotes chicos y con
+> conexiones ya calientes.
+
+---
+
+## Estructura
+
+> Los exports incluyen csv además de parquet, como pide el brief, pero el csv
+> de `preferencias` solo pesa ~250 MB contra 1,7 MB del parquet equivalente.
+> Si el espacio importa (este proyecto vive en Dropbox), borrá los `.csv` de
+> `data/out/` después de usarlos: se regeneran con `vuce export`.
+
+```
+src/vuce/          código
+data/raw/          respuestas crudas por fecha de snapshot (NO versionado)
+data/warehouse.duckdb
+data/out/          exports parquet + csv
+reports/           un reporte Markdown por snapshot
+logs/
+```
+
+### Almacenamiento
+
+`data/raw/` acumula ~45 MB comprimidos por semana más ~130 MB por mes:
+**del orden de 4 GB por año**. No entra en un repo git y tampoco conviene en
+Dropbox, donde este proyecto vive hoy.
+
+Por eso:
+
+- `data/raw/`, `data/warehouse.duckdb` y `logs/` están en `.gitignore`.
+- Los workflows publican el crudo y el warehouse como **assets de GitHub
+  Releases** (un release `raw-YYYY-MM-DD` por snapshot, más un release
+  `warehouse` que se sobrescribe).
+- Al repo se commitean solo los reportes y los parquet de `data/out/`.
+
+Si preferís S3, R2 o un disco externo, el cambio está acotado a los pasos de
+publicación de los workflows; el pipeline no asume dónde vive el crudo.
+
+> **Si corrés local en Dropbox:** excluí `data/raw/` y `.venv/` de la
+> sincronización, o vas a sincronizar decenas de miles de archivos y varios GB.
+
+### Formato del crudo
+
+Un shard NDJSON comprimido por capítulo y endpoint
+(`data/raw/2026-09-10/tributaciones/17.ndjson.gz`), no un archivo por request.
+Un snapshot son ~167.000 requests; esa cantidad de archivos chicos es
+inmanejable en Windows, en Dropbox y en cualquier backup.
+
+Cada línea conserva el **cuerpo textual exacto** de la respuesta, más url,
+código HTTP, timestamp, intentos y sha256. El crudo sigue siendo crudo.
+
+El formato aprovecha que los miembros gzip concatenados forman un gzip válido:
+se puede appendear sin reescribir, que es lo que hace la corrida reanudable.
+
+---
+
+## Reanudable y append-only
+
+- Cada request queda registrada en `fetch_log` con su estado. Al reejecutar un
+  snapshot, lo que ya está en `ok` o `permanente` no se vuelve a pedir.
+  Verificado: la segunda corrida sobre el mismo snapshot hace **cero requests**.
+- Ningún snapshot previo se sobrescribe ni se borra.
+- Las tablas derivadas (`snapshots`, `tributos`, `preferencias`, ...) sí se
+  reescriben por fecha de snapshot: son materializaciones. `vuce parse` sobre
+  un snapshot viejo lo reconstruye con la lógica de parseo actual sin volver a
+  pedir nada a la API.
+
+---
+
+## Automatización
+
+Tres workflows en `.github/workflows/`:
+
+| Workflow | Cuándo | Qué hace |
+|---|---|---|
+| `snapshot-semanal.yml` | Domingos 07:00 UTC | Árbol, tributaciones, preferencias, normativa (deltas), vigencias, reporte |
+| `snapshot-mensual.yml` | Día 1 de cada mes | Solo intervenciones |
+| `backfill-normativa.yml` | Manual | Backfill completo de la norma fundante |
+
+Están separados a propósito. Las intervenciones son el 76% del volumen y el
+55% del tiempo; juntarlas con el resto pondría el job cerca del **límite de 6
+horas** de los runners de GitHub.
+
+Tampoco se shardean en paralelo: 8 shards × 5 requests simultáneas serían 40
+contra un sitio público de gobierno. Un solo job a concurrencia 5, que entra
+holgado en el límite de tiempo.
+
+El workflow semanal corre primero un job `smoke` que falla rápido si la API no
+responde desde el runner, para no descubrirlo a las dos horas de corrida.
+
+### Configuración
+
+Definí la variable de repositorio `VUCE_CONTACT_EMAIL` con tu mail
+(Settings → Secrets and variables → Actions → Variables). Va en el User-Agent
+de cada request.
+
+### Bloqueo por IP
+
+**El sitio bloquea por volumen acumulado.** Tras ~105.000 requests en ~1 h 30 m
+devuelve HTTP 403 del WAF (openresty) en todos los endpoints, incluido
+`/auth/generate`, y sin ningún HTTP 429 previo que avise.
+
+El pipeline aborta la corrida ante el primer 403 en vez de seguir gastando
+requests, y esas requests **no** se marcan como fallo definitivo, así que la
+reejecución las retoma. El `vuce smoke` de cada workflow verifica que la IP
+esté habilitada antes de empezar.
+
+Sugerencia operativa: no más de ~40.000 requests por día desde una misma IP, y
+separar las fases largas por días. Los detalles y el procedimiento de
+recuperación están en [LIMITES_API.md](LIMITES_API.md).
+
+Si igual quisieras correrlo local en Windows, es el mismo comando (`vuce run`)
+y el Programador de tareas alcanza. La única diferencia es que el crudo y el
+warehouse quedan en tu disco en vez de en Releases.
+
+---
+
+## Variables de entorno
+
+| Variable | Default | Para qué |
+|---|---|---|
+| `VUCE_BASE_URL` | `https://qa.ci.vuce.gob.ar` | Host de la API |
+| `ARCA_ZIP_URL` | zip del Arancel Integrado | Fuente del universo |
+| `VUCE_CONTACT_EMAIL` | *(vacío)* | Mail de contacto en el User-Agent. **Definila**: sin ella el User-Agent queda sin vía de contacto |
+| `VUCE_MAX_CONCURRENCY` | `5` | Requests simultáneas |
+| `VUCE_REQUEST_TIMEOUT` | `45` | Timeout por request, en segundos |
+| `VUCE_MAX_ATTEMPTS` | `6` | Reintentos antes de dar por agotada una request |
+
+> `VUCE_BASE_URL` es configurable a propósito: el bundle de producción de VUCE
+> apunta hoy a un host llamado `qa`, lo que sugiere una configuración de build
+> no intencional que podrían corregir sin aviso. Si eso pasa, se cambia la
+> variable, no el código.
+
+---
+
+## Advertencias para el análisis
+
+Tres cosas que hay que leer antes de usar el dataset para estimar algo. Las
+tres están desarrolladas en [DATA_DICTIONARY.md](DATA_DICTIONARY.md).
+
+1. **Alícuota base vs. efectiva.** ARCA y la serie retrospectiva publican la
+   base; el dataset trae la efectiva. Difieren en 599 posiciones.
+2. **El corte en `vigencias`.** El intervalo que nace en la fecha del primer
+   snapshot puede reflejar el cambio de fuente, no un cambio de política.
+   Filtrar por `fuente_vigencia`.
+3. **`derecho_exportacion_adicional` no se suma** al derecho de exportación
+   efectivo. Es un campo residual del nomenclador.
+
+Y si el dataset tiene `tiene_intervenciones` en `NULL`, es porque esa capa
+quedó pendiente: ver [LIMITES_API.md](LIMITES_API.md) §4 para completarla.
+
+Una última sobre el diseño: la granularidad SIM no es un capricho. Entre el 9% y el
+29% de los NCM8 con más de una posición SIM tienen tributación o intervenciones
+distintas entre sus posiciones. Agregar a NCM8 destruiría variación real.

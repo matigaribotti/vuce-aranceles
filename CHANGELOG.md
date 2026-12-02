@@ -1,0 +1,106 @@
+# CHANGELOG de datos
+
+Un registro por snapshot: que cambio en el nomenclador, que cambio en las
+alicuotas y que de eso es **politica tributaria** y que es **correccion de la
+fuente**. La distincion no es cosmetica: un cambio de medicion que se interpreta
+como cambio de politica produce un resultado econometrico falso.
+
+Append-only. Ninguna entrada se reescribe.
+
+---
+
+## 2026-12-01
+
+Primer snapshot que cierra el ciclo completo sin fallos. 101.436 requests,
+cobertura 100%, cero errores permanentes, cero reintentos agotados.
+
+- Posiciones SIM: **33.037** (+1 neto respecto del 2026-09-10)
+- Altas: 3 · Bajas: 2
+- Posiciones x operacion con al menos un cambio de alicuota: **1.628**
+
+### Nomenclador
+
+| | Posicion SIM | Descripcion |
+|---|---|---|
+| alta | `9503.00.80.110D` | Juguete estrujable "Squeezy Dumplings" |
+| alta | `9503.00.80.190E` | Los demas |
+| alta | `9503.00.99.996P` | Los demas, de plastico |
+| baja | `2306.90.90.000N` | Los demas |
+| baja | `9503.00.80.100A` | Juguete estrujable "Squeezy/Squeeze/Squishy" o similares |
+
+Las altas y bajas del capitulo 95 son un desdoblamiento, no una creacion: la
+posicion `9503.00.80.100A` se reemplaza por `110D` y `190E`. Para una serie de
+tratamiento arancelario esto es discontinuidad de identificador, no cambio de
+politica.
+
+### Cambios de alicuota por variable
+
+| Variable | Posiciones x op | Transicion dominante |
+|---|---:|---|
+| `iva_adicional` | 1.242 | 10,5 -> 10 (1.089) y 10,5 -> 20 (153) |
+| `derecho_exportacion` | 214 | 3,38 -> 2,62 (196) y 2,25 -> 1,75 (15) |
+| `iva` | 148 | 21 -> 10,5 |
+| `arancel_externo_comun` | 39 | 18 -> 0 (19), 20 -> 0 (11), 12,6 -> 12 (9) |
+| resto | 9 | altas/bajas de posicion y 1 `tasa_estadistica` 3 -> 0 |
+
+### AVISO: el 76% de los cambios es correccion de la fuente, no politica
+
+**`iva_adicional`: los 1.242 cambios son casi con certeza una correccion de
+datos de VUCE.** La evidencia:
+
+1. El valor 10,5 **desaparecio por completo** del campo. En septiembre 1.242
+   posiciones lo tenian; en diciembre, cero. Un cambio de politica que vacia un
+   valor y reparte sus casos entre dos valores distintos (10 y 20) no es un
+   cambio de politica: es una reclasificacion.
+2. **10,5% no es una alicuota valida de percepcion de IVA.** La percepcion
+   adicional de IVA a la importacion es 10% o 20%. 10,5% es la alicuota
+   *reducida del IVA*, no de su percepcion. VUCE estaba publicando la alicuota
+   del tributo en el campo de su percepcion.
+3. El solapamiento con los 148 casos de `iva` 21 -> 10,5 es de solo 18
+   posiciones, asi que no se trata de un movimiento conjunto de ambos campos.
+
+**Implicancia para el analisis.** Cualquier estimacion que use `iva_adicional`
+con corte en este snapshot va a leer 1.242 saltos simultaneos el 2026-12-01 que
+no corresponden a ninguna norma. Hasta que el backfill de `normativa` permita
+atribuir cada alicuota a su norma fundante y confirmarlo, tratar ese campo como
+**no comparable entre el 2026-09-10 y el 2026-12-01**. Los otros 386 cambios
+(derechos de exportacion, IVA, AEC) no muestran este patron y son consistentes
+con normativa real.
+
+Los dos cortes de derecho de exportacion comparten factor: 3,38 -> 2,62 y
+2,25 -> 1,75 son ambos una reduccion del 22,5%. Es la firma de una sola norma
+que recorta proporcionalmente, no de 211 decisiones separadas.
+
+### Nota sobre el intervalo
+
+Entre este snapshot y el anterior pasaron **82 dias**, no una semana: el
+proyecto estuvo detenido desde el bloqueo de IP del 2026-09-10 (ver
+LIMITES_API.md). Todo cambio listado aca ocurrio en algun momento de esa
+ventana, y las fechas de `valid_from` en `vigencias` para estos intervalos
+marcan **cuando lo observamos**, no cuando entro en vigencia. La atribucion
+temporal fina requiere la norma fundante.
+
+### Pendiente en este snapshot
+
+- `intervenciones`: 0 filas. Excluido deliberadamente del snapshot semanal por
+  volumen; corre aparte (LIMITES_API.md seccion 4).
+- `normativa`: 0 filas. Sin backfill todavia.
+- `historicos`: sin ampliar. La serie retrospectiva sigue siendo la de
+  septiembre (7.323 registros, 2.772 posiciones de 33.037).
+
+---
+
+## 2026-09-10
+
+Primer snapshot del proyecto. Base de comparacion, sin snapshot anterior contra
+el cual diferenciar.
+
+- Posiciones SIM: 33.036
+- Cobertura `tributaciones`: 100% (66.072/66.072)
+- `intervenciones`: 28.002 filas, cobertura parcial (2.814 de 66.072 requests).
+  La corrida se corto por bloqueo de IP del WAF tras ~105.000 requests.
+- `historicos`: 7.323 registros, que siembran `vigencias` hacia atras hasta el
+  2021-02-05.
+- `divergencia_arca_vuce`: 620 posiciones donde el arancel aplicado por VUCE
+  difiere del AEC base de ARCA. Es el objeto de estudio, no un error de
+  captura (DATA_DICTIONARY.md, seccion "alicuota base vs. efectiva").

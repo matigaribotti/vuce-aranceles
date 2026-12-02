@@ -1,0 +1,131 @@
+name: Snapshot semanal
+
+# Corre el snapshot semanal: arbol del nomenclador, tributaciones y
+# preferencias. Las intervenciones van en un workflow mensual aparte
+# (snapshot-mensual.yml) porque son el 76% del volumen; separarlas mantiene
+# cada job holgadamente por debajo del limite de 6 h de los runners.
+#
+# Concurrencia: 5 requests simultaneas, un solo job. No se shardea en paralelo
+# a proposito: 8 shards x 5 serian 40 requests simultaneas contra un sitio
+# publico de gobierno.
+
+on:
+  schedule:
+    - cron: "0 7 * * 0"      # domingos 07:00 UTC = 04:00 Argentina
+  workflow_dispatch:
+    inputs:
+      fecha:
+        description: "Fecha del snapshot (YYYY-MM-DD). Vacio = hoy"
+        required: false
+      capitulos:
+        description: "Capitulos, ej. '17' o '01-10'. Vacio = todos"
+        required: false
+
+concurrency:
+  group: vuce-snapshot
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  smoke:
+    name: Verificar acceso a la API
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -e .
+      - name: Smoke test desde IP de datacenter
+        run: vuce smoke
+        env:
+          VUCE_CONTACT_EMAIL: ${{ vars.VUCE_CONTACT_EMAIL }}
+
+  snapshot:
+    name: Descargar y materializar
+    needs: smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - run: pip install -e .
+
+      - name: Fecha del snapshot
+        id: fecha
+        run: echo "valor=${{ inputs.fecha || '' }}" >> "$GITHUB_OUTPUT"
+
+      - name: Restaurar warehouse del ultimo release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p data
+          if gh release download warehouse --pattern warehouse.duckdb --dir data --clobber 2>/dev/null; then
+            echo "Warehouse restaurado ($(du -h data/warehouse.duckdb | cut -f1))"
+          else
+            echo "Sin warehouse previo: primera corrida"
+            vuce init
+          fi
+
+      - name: Snapshot
+        env:
+          VUCE_CONTACT_EMAIL: ${{ vars.VUCE_CONTACT_EMAIL }}
+          VUCE_MAX_CONCURRENCY: "5"
+        run: |
+          vuce snapshot \
+            ${{ steps.fecha.outputs.valor && format('--date {0}', steps.fecha.outputs.valor) || '' }} \
+            ${{ inputs.capitulos && format('--chapters {0}', inputs.capitulos) || '' }} \
+            --intervenciones no
+
+      - name: Parsear, normativa (deltas), vigencias y exports
+        env:
+          VUCE_CONTACT_EMAIL: ${{ vars.VUCE_CONTACT_EMAIL }}
+        run: |
+          FECHA_ARG="${{ steps.fecha.outputs.valor && format('--date {0}', steps.fecha.outputs.valor) || '' }}"
+          vuce parse $FECHA_ARG
+          vuce normativa $FECHA_ARG
+          vuce vigencias $FECHA_ARG
+          vuce export $FECHA_ARG
+          vuce report $FECHA_ARG
+
+      - name: Validar
+        id: validar
+        continue-on-error: true
+        run: vuce validate ${{ steps.fecha.outputs.valor && format('--date {0}', steps.fecha.outputs.valor) || '' }}
+
+      - name: Publicar crudo y warehouse como assets de release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          FECHA="${{ steps.fecha.outputs.valor }}"
+          FECHA="${FECHA:-$(date -u +%F)}"
+          tar -czf "raw-$FECHA.tar.gz" -C data/raw "$FECHA"
+          gh release create "raw-$FECHA" --title "Crudo $FECHA" --notes "Respuestas crudas del snapshot $FECHA" 2>/dev/null || true
+          gh release upload "raw-$FECHA" "raw-$FECHA.tar.gz" --clobber
+          gh release create warehouse --title "Warehouse" --notes "Warehouse DuckDB acumulado" 2>/dev/null || true
+          gh release upload warehouse data/warehouse.duckdb --clobber
+
+      - name: Commitear reporte y exports
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f reports/ data/out/*.parquet
+          if git diff --staged --quiet; then
+            echo "Sin cambios que commitear"
+          else
+            git commit -m "Snapshot $(date -u +%F): reporte y exports"
+            git push
+          fi
+
+      - name: Fallar si la validacion dio error
+        if: steps.validar.outcome == 'failure'
+        run: |
+          echo "::error::La validacion del snapshot reporto errores. Ver reports/"
+          exit 1

@@ -1,0 +1,21 @@
+[project]
+name = "vuce-aranceles"
+version = "0.1.0"
+description = "Panel reproducible del tratamiento arancelario y tributario argentino por posicion SIM"
+requires-python = ">=3.11"
+dependencies = [
+    "httpx==0.28.1",
+    "tenacity==9.1.4",
+    "polars==1.44.2",
+    "duckdb==1.5.5",
+]
+
+[project.scripts]
+vuce = "vuce.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -1,0 +1,334 @@
+"""Interfaz de linea de comandos del pipeline."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import logging
+import sys
+from datetime import date, datetime
+from pathlib import Path
+
+from vuce import export, normativa, pipeline, report, validate, vigencias, warehouse
+from vuce.config import (
+    LOGS_DIR,
+    SnapshotPaths,
+    advertir_sin_contacto,
+    ensure_dirs,
+)
+from vuce.fetch import FetchLog
+from vuce.http import VuceClient
+from vuce.raw import RawWriter
+
+log = logging.getLogger("vuce")
+
+
+def _configurar_logging(snapshot_date: date, verboso: bool) -> None:
+    ensure_dirs()
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    formato = "%(asctime)s %(levelname)-7s %(name)-16s | %(message)s"
+    handlers: list[logging.Handler] = [logging.StreamHandler(sys.stderr)]
+    archivo = LOGS_DIR / f"{snapshot_date}.log"
+    handlers.append(logging.FileHandler(archivo, encoding="utf-8"))
+    logging.basicConfig(
+        level=logging.DEBUG if verboso else logging.INFO,
+        format=formato,
+        handlers=handlers,
+        force=True,
+    )
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+    aviso = advertir_sin_contacto()
+    if aviso:
+        log.warning(aviso)
+
+
+def _fecha(texto: str | None) -> date:
+    if texto is None:
+        return date.today()
+    return datetime.strptime(texto, "%Y-%m-%d").date()
+
+
+def _capitulos(texto: str | None) -> set[str] | None:
+    if not texto:
+        return None
+    salida: set[str] = set()
+    for parte in texto.split(","):
+        parte = parte.strip()
+        if "-" in parte:
+            inicio, fin = parte.split("-", 1)
+            salida.update(f"{n:02d}" for n in range(int(inicio), int(fin) + 1))
+        elif parte:
+            salida.add(f"{int(parte):02d}")
+    return salida
+
+
+def _universo(snapshot_date: date, capitulos: set[str] | None) -> int:
+    with warehouse.connect() as connection:
+        fila = connection.execute(
+            "SELECT count(*) FROM nomenclador WHERE fecha_snapshot = ? AND evento <> 'baja'",
+            [snapshot_date],
+        ).fetchone()
+    return int(fila[0]) if fila and fila[0] else 0
+
+
+# --------------------------------------------------------------------------
+# Comandos
+# --------------------------------------------------------------------------
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    warehouse.init()
+    return 0
+
+
+def cmd_smoke(args: argparse.Namespace) -> int:
+    """Verifica que la API responda desde esta maquina o este runner.
+
+    Pensado para correr primero en GitHub Actions y confirmar que no hay
+    bloqueo por IP de datacenter antes de lanzar una corrida de horas.
+    """
+
+    async def run() -> int:
+        async with VuceClient(concurrency=1) as client:
+            pruebas = [
+                ("tributaciones", "/tributaciones/obtenerOperacion?posicion=1701.14.00.000K&operacion=E"),
+                ("arbol", "/posiciones/siguienteHijo/17011"),
+                ("fecha_proceso", "/procesos/fecha"),
+            ]
+            fallo = False
+            for nombre, path in pruebas:
+                resultado = await client.get(path)
+                estado = "OK" if resultado.ok else "FALLO"
+                print(f"[{estado}] {nombre}: HTTP {resultado.http_code} "
+                      f"({len(resultado.body)} bytes, {resultado.attempts} intento/s)")
+                if not resultado.ok:
+                    fallo = True
+                    print(f"        {resultado.body[:200]}")
+            return 1 if fallo else 0
+
+    return asyncio.run(run())
+
+
+def cmd_snapshot(args: argparse.Namespace) -> int:
+    snapshot_date = _fecha(args.date)
+    _configurar_logging(snapshot_date, args.verbose)
+    con_intervenciones = None
+    if args.intervenciones == "si":
+        con_intervenciones = True
+    elif args.intervenciones == "no":
+        con_intervenciones = False
+
+    resultado = asyncio.run(
+        pipeline.run_snapshot(
+            snapshot_date,
+            con_intervenciones=con_intervenciones,
+            con_historicos=args.historicos,
+            capitulos=_capitulos(args.chapters),
+            concurrency=args.concurrency,
+            max_rps=args.max_rps,
+            solo=set(args.only.split(",")) if args.only else None,
+            limite_minutos=args.max_minutes,
+        )
+    )
+    print(f"\nSnapshot {resultado.snapshot_date}: {resultado.posiciones} posiciones SIM")
+    for endpoint, stats in resultado.por_endpoint.items():
+        print(f"  {endpoint:<16} {stats.resumen()}")
+    fallidas = sum(s.agotado for s in resultado.por_endpoint.values())
+    return 1 if fallidas else 0
+
+
+def cmd_normativa(args: argparse.Namespace) -> int:
+    snapshot_date = _fecha(args.date)
+    _configurar_logging(snapshot_date, args.verbose)
+    paths = SnapshotPaths(snapshot_date)
+
+    async def run() -> int:
+        with warehouse.connect() as connection:
+            tuplas = normativa.tuplas_pendientes(
+                connection, snapshot_date, solo_cambios=not args.full
+            )
+            if not tuplas:
+                print("No hay tuplas de normativa pendientes.")
+                return 0
+            print(f"Tuplas pendientes: {len(tuplas):,}")
+            if args.dry_run:
+                return 0
+            fetch_log = FetchLog(connection, snapshot_date)
+            async with VuceClient(concurrency=args.concurrency or 5) as client:
+                stats = await normativa.fetch(
+                    client, RawWriter(), fetch_log, paths, tuplas
+                )
+            fetch_log.flush()
+            normativa.materializar(connection, snapshot_date)
+            print(stats.resumen())
+            return 1 if stats.agotado else 0
+
+    return asyncio.run(run())
+
+
+def cmd_parse(args: argparse.Namespace) -> int:
+    snapshot_date = _fecha(args.date)
+    _configurar_logging(snapshot_date, args.verbose)
+    conteos = pipeline.parse_snapshot(snapshot_date, _capitulos(args.chapters))
+    for tabla, n in conteos.items():
+        print(f"  {tabla:<24} {n:,}")
+    return 0
+
+
+def cmd_vigencias(args: argparse.Namespace) -> int:
+    _configurar_logging(_fecha(args.date), args.verbose)
+    with warehouse.connect() as connection:
+        total = vigencias.construir(connection)
+    print(f"vigencias: {total:,} intervalos")
+    return 0
+
+
+def cmd_validate(args: argparse.Namespace) -> int:
+    snapshot_date = _fecha(args.date)
+    _configurar_logging(snapshot_date, args.verbose)
+    universo = _universo(snapshot_date, _capitulos(args.chapters))
+    with warehouse.connect() as connection:
+        chequeos = validate.validar(connection, snapshot_date, universo)
+    for chequeo in chequeos:
+        print(f"[{chequeo.severidad:<7}] {chequeo.nombre:<32} {chequeo.valor:<16} {chequeo.detalle}")
+    return 1 if validate.peor_severidad(chequeos) == validate.ERROR else 0
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    snapshot_date = _fecha(args.date)
+    _configurar_logging(snapshot_date, args.verbose)
+    universo = _universo(snapshot_date, None)
+    with warehouse.connect() as connection:
+        chequeos = validate.validar(connection, snapshot_date, universo)
+        path = report.generar(connection, snapshot_date, chequeos)
+    print(path)
+    return 0
+
+
+def cmd_export(args: argparse.Namespace) -> int:
+    snapshot_date = _fecha(args.date)
+    _configurar_logging(snapshot_date, args.verbose)
+    with warehouse.connect() as connection:
+        generados = export.exportar(
+            connection, snapshot_date, destino=Path(args.out) if args.out else None
+        )
+    print(f"{len(generados)} archivos exportados")
+    return 0
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    """Corrida completa: snapshot, parseo, vigencias, validacion, reporte y export."""
+    codigo = cmd_snapshot(args)
+    cmd_parse(args)
+    if not args.skip_normativa:
+        args.full = False
+        args.dry_run = False
+        cmd_normativa(args)
+    cmd_vigencias(args)
+    cmd_export(args)
+    cmd_report(args)
+    return codigo
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="vuce",
+        description="Panel de aranceles argentinos por posicion SIM (VUCE + ARCA)",
+    )
+    parser.add_argument("--verbose", action="store_true", help="Log en nivel DEBUG")
+    sub = parser.add_subparsers(dest="comando", required=True)
+
+    def comun(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--date", help="Fecha del snapshot (YYYY-MM-DD). Por defecto hoy")
+        p.add_argument(
+            "--chapters",
+            help="Capitulos a procesar, ej. '17' o '01-10,84'. Por defecto todos",
+        )
+        p.add_argument("--verbose", action="store_true")
+
+    p = sub.add_parser("init", help="Crea el warehouse y sus tablas")
+    p.add_argument("--verbose", action="store_true")
+    p.set_defaults(func=cmd_init)
+
+    p = sub.add_parser("smoke", help="Verifica que la API responda desde esta maquina")
+    p.add_argument("--verbose", action="store_true")
+    p.set_defaults(func=cmd_smoke)
+
+    p = sub.add_parser("snapshot", help="Descarga un snapshot (reanudable)")
+    comun(p)
+    p.add_argument(
+        "--intervenciones",
+        choices=("auto", "si", "no"),
+        default="auto",
+        help="auto = solo en el primer snapshot del mes",
+    )
+    p.add_argument("--historicos", action="store_true", help="Incluye la serie retrospectiva")
+    p.add_argument("--concurrency", type=int, help="Requests simultaneas (default 5)")
+    p.add_argument(
+        "--only",
+        help="Corre solo estos endpoints, separados por coma "
+        "(tree, tributaciones, preferencias, intervenciones, historicos)",
+    )
+    p.add_argument(
+        "--max-minutes",
+        type=float,
+        help="Presupuesto de tiempo por endpoint. Al agotarse corta limpio y "
+        "el comando queda listo para retomar",
+    )
+    p.add_argument(
+        "--max-rps", type=float, help="Techo de requests por segundo (default 8)"
+    )
+    p.set_defaults(func=cmd_snapshot)
+
+    p = sub.add_parser("normativa", help="Norma fundante de cada alicuota")
+    comun(p)
+    p.add_argument("--full", action="store_true", help="Backfill completo en vez de deltas")
+    p.add_argument("--dry-run", action="store_true", help="Solo cuenta las tuplas pendientes")
+    p.add_argument("--concurrency", type=int)
+    p.set_defaults(func=cmd_normativa)
+
+    p = sub.add_parser("parse", help="Reconstruye las tablas derivadas desde data/raw")
+    comun(p)
+    p.set_defaults(func=cmd_parse)
+
+    p = sub.add_parser("vigencias", help="Reconstruye la tabla vigencias")
+    comun(p)
+    p.set_defaults(func=cmd_vigencias)
+
+    p = sub.add_parser("validate", help="Valida un snapshot")
+    comun(p)
+    p.set_defaults(func=cmd_validate)
+
+    p = sub.add_parser("report", help="Escribe el reporte Markdown del snapshot")
+    comun(p)
+    p.set_defaults(func=cmd_report)
+
+    p = sub.add_parser("export", help="Exporta parquet y csv")
+    comun(p)
+    p.add_argument("--out", help="Directorio destino")
+    p.set_defaults(func=cmd_export)
+
+    p = sub.add_parser("run", help="Corrida completa de punta a punta")
+    comun(p)
+    p.add_argument("--intervenciones", choices=("auto", "si", "no"), default="auto")
+    p.add_argument("--historicos", action="store_true")
+    p.add_argument("--concurrency", type=int)
+    p.add_argument("--skip-normativa", action="store_true")
+    p.add_argument("--only")
+    p.add_argument("--max-minutes", type=float)
+    p.add_argument("--max-rps", type=float)
+    p.add_argument("--out")
+    p.set_defaults(func=cmd_run)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args) or 0)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

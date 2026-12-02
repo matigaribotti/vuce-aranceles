@@ -1,0 +1,104 @@
+name: Snapshot mensual (intervenciones)
+
+# Las intervenciones son el 76% del volumen crudo y su endpoint tiene un techo
+# medido de ~1,9 req/s que no depende de la concurrencia (ver LIMITES_API.md).
+# Un pase completo son ~9 h 40 m: NO entra en el limite de 6 h de los runners.
+#
+# Por eso corre en CUATRO tramos, los dias 1 a 4 de cada mes, de ~2 h 30 m cada
+# uno. Cada tramo retoma donde quedo el anterior gracias al checkpointing en
+# `fetch_log`, asi que el comando es identico en los cuatro.
+#
+# Correr un tramo por dia tambien mantiene el volumen diario por IP bien por
+# debajo del umbral que nos hizo ganar un 403 del WAF el 2026-09-10.
+
+on:
+  schedule:
+    - cron: "0 7 1-4 * *"    # dias 1 a 4 de cada mes, 07:00 UTC
+  workflow_dispatch:
+    inputs:
+      fecha:
+        description: "Fecha del snapshot (YYYY-MM-DD). Vacio = hoy"
+        required: false
+
+concurrency:
+  group: vuce-snapshot
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  intervenciones:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -e .
+
+      - name: Verificar que la IP no este bloqueada
+        run: vuce smoke
+        env:
+          VUCE_CONTACT_EMAIL: ${{ vars.VUCE_CONTACT_EMAIL }}
+
+      - name: Restaurar warehouse
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p data
+          gh release download warehouse --pattern warehouse.duckdb --dir data --clobber || vuce init
+
+      - name: Restaurar crudo del snapshot semanal de esta fecha
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          FECHA="${{ inputs.fecha }}"
+          FECHA="${FECHA:-$(date -u +%F)}"
+          mkdir -p data/raw
+          if gh release download "raw-$FECHA" --pattern "raw-$FECHA.tar.gz" --dir . --clobber 2>/dev/null; then
+            tar -xzf "raw-$FECHA.tar.gz" -C data/raw
+          fi
+
+      # Un tramo de 150 min. Si no alcanza, el comando corta limpio y el
+      # tramo del dia siguiente retoma exactamente donde quedo.
+      - name: Intervenciones (tramo de 150 min)
+        env:
+          VUCE_CONTACT_EMAIL: ${{ vars.VUCE_CONTACT_EMAIL }}
+          VUCE_MAX_CONCURRENCY: "5"
+        run: |
+          vuce snapshot ${{ inputs.fecha && format('--date {0}', inputs.fecha) || '' }} \
+            --only intervenciones --max-minutes 150
+
+      - name: Rematerializar y reportar
+        # Corre en cada tramo: el reporte muestra la cobertura parcial, y las
+        # posiciones aun no consultadas quedan en NULL, no en cero.
+        run: |
+          FECHA_ARG="${{ inputs.fecha && format('--date {0}', inputs.fecha) || '' }}"
+          vuce parse $FECHA_ARG
+          vuce vigencias $FECHA_ARG
+          vuce export $FECHA_ARG
+          vuce report $FECHA_ARG
+
+      - name: Publicar assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          FECHA="${{ inputs.fecha }}"
+          FECHA="${FECHA:-$(date -u +%F)}"
+          tar -czf "raw-$FECHA.tar.gz" -C data/raw "$FECHA"
+          gh release create "raw-$FECHA" --title "Crudo $FECHA" --notes "Snapshot $FECHA" 2>/dev/null || true
+          gh release upload "raw-$FECHA" "raw-$FECHA.tar.gz" --clobber
+          gh release upload warehouse data/warehouse.duckdb --clobber
+
+      - name: Commitear reporte y exports
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f reports/ data/out/*.parquet
+          git diff --staged --quiet || {
+            git commit -m "Intervenciones $(date -u +%F)"
+            git push
+          }

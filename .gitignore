@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+
+# Datos crudos: append-only pero NO versionados en git.
+# ~430 MB por snapshot semanal, ~1,3 GB adicionales por snapshot mensual
+# de intervenciones. Ver README, seccion "Almacenamiento".
+data/raw/
+data/warehouse.duckdb
+data/warehouse.duckdb.wal
+logs/
+
+# De los exports se versiona SOLO el parquet. El csv es la misma informacion
+# a 66x el tamano (513 MB vs 7,7 MB hoy) y se regenera con `vuce export`, asi
+# que versionarlo haria crecer el repo ~250 MB por snapshot para siempre.
+data/out/*.csv
