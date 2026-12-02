@@ -15,3 +15,8 @@ logs/
 # a 66x el tamano (513 MB vs 7,7 MB hoy) y se regenera con `vuce export`, asi
 # que versionarlo haria crecer el repo ~250 MB por snapshot para siempre.
 data/out/*.csv
+
+# Metadata de build: se regenera con `pip install -e .`
+*.egg-info/
+build/
+dist/

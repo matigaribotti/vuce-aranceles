@@ -1,9 +1,0 @@
-Metadata-Version: 2.4
-Name: vuce-aranceles
-Version: 0.1.0
-Summary: Panel reproducible del tratamiento arancelario y tributario argentino por posicion SIM
-Requires-Python: >=3.11
-Requires-Dist: httpx==0.28.1
-Requires-Dist: tenacity==9.1.4
-Requires-Dist: polars==1.44.2
-Requires-Dist: duckdb==1.5.5
