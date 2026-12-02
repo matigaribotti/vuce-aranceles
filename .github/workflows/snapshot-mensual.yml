@@ -44,13 +44,20 @@ jobs:
         env:
           VUCE_CONTACT_EMAIL: ${{ vars.VUCE_CONTACT_EMAIL }}
 
+      # Obligatoria. Con `|| vuce init` el job arrancaba de cero ante
+      # cualquier fallo de descarga y al final publicaba un warehouse vacio
+      # como estado oficial, dejando los snapshots ya hechos fuera del circuito.
       - name: Restaurar warehouse
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p data
-          gh release download warehouse --pattern warehouse.duckdb --dir data --clobber || vuce init
+          gh release download warehouse --pattern warehouse.duckdb --dir data --clobber
+          ls -la data/warehouse.duckdb
 
+      # Tambien obligatoria: este job baja solo intervenciones, pero
+      # `vuce parse` reconstruye el snapshot entero desde el crudo. Sin el
+      # crudo completo aborta con CrudoAusente antes de tocar el warehouse.
       - name: Restaurar crudo del snapshot semanal de esta fecha
         env:
           GH_TOKEN: ${{ github.token }}
@@ -58,9 +65,8 @@ jobs:
           FECHA="${{ inputs.fecha }}"
           FECHA="${FECHA:-$(date -u +%F)}"
           mkdir -p data/raw
-          if gh release download "raw-$FECHA" --pattern "raw-$FECHA.tar.gz" --dir . --clobber 2>/dev/null; then
-            tar -xzf "raw-$FECHA.tar.gz" -C data/raw
-          fi
+          gh release download "raw-$FECHA" --pattern "raw-$FECHA.tar.gz" --dir . --clobber
+          tar -xzf "raw-$FECHA.tar.gz" -C data/raw
 
       # Un tramo de 150 min. Si no alcanza, el comando corta limpio y el
       # tramo del dia siguiente retoma exactamente donde quedo.

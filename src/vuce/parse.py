@@ -339,13 +339,57 @@ def parse_normativa(paths: SnapshotPaths, snapshot_date: date) -> list[tuple]:
 # --------------------------------------------------------------------------
 
 
+class CrudoAusente(RuntimeError):
+    """Falta el crudo de un endpoint que la tabla destino ya tiene materializado.
+
+    `_reemplazar` borra por fecha antes de insertar, asi que parsear un
+    snapshot con el crudo incompleto vaciaria la tabla en silencio. Pasa
+    naturalmente al correr un endpoint suelto en una maquina que no tiene el
+    crudo del resto (un runner de CI, por ejemplo). Es un corte, no un dato:
+    se aborta antes de tocar el warehouse.
+    """
+
+
+def _hay_crudo(paths: SnapshotPaths, endpoint: str) -> bool:
+    directorio = paths.endpoint_dir(endpoint)
+    return directorio.is_dir() and any(directorio.glob("*.ndjson.gz"))
+
+
+def _filas_previas(
+    connection: duckdb.DuckDBPyConnection, tabla: str, snapshot_date: date
+) -> int:
+    return connection.execute(
+        f"SELECT COUNT(*) FROM {tabla} WHERE fecha_snapshot = ?", [snapshot_date]
+    ).fetchone()[0]
+
+
 def _reemplazar(
     connection: duckdb.DuckDBPyConnection,
     tabla: str,
     snapshot_date: date,
     filas: Sequence[tuple],
     columnas: int,
+    *,
+    endpoint: str,
+    paths: SnapshotPaths,
 ) -> int:
+    """Reemplaza las filas del snapshot, salvo que el crudo no este.
+
+    Sin crudo y sin filas previas no hay nada que hacer. Sin crudo pero con
+    filas previas, borrar seria perder datos ya materializados: se aborta.
+    """
+    if not filas and not _hay_crudo(paths, endpoint):
+        previas = _filas_previas(connection, tabla, snapshot_date)
+        if previas:
+            raise CrudoAusente(
+                f"No hay crudo de `{endpoint}` en {paths.endpoint_dir(endpoint)}, "
+                f"pero `{tabla}` ya tiene {previas:,} filas del {snapshot_date}. "
+                "Parsear ahora las borraria. Restaura el crudo completo del "
+                "snapshot (release `raw-"
+                f"{snapshot_date}`) antes de reparsear."
+            )
+        log.info("  %s: sin crudo y sin filas previas, se omite", tabla)
+        return 0
     connection.execute(f"DELETE FROM {tabla} WHERE fecha_snapshot = ?", [snapshot_date])
     if filas:
         marcadores = ", ".join("?" * columnas)
@@ -450,17 +494,20 @@ def materializar(
 
     filas_tributos = parse_tributaciones(paths, snapshot_date)
     conteos["tributos"] = _reemplazar(
-        connection, "tributos", snapshot_date, filas_tributos, 11
+        connection, "tributos", snapshot_date, filas_tributos, 11,
+        endpoint="tributaciones", paths=paths,
     )
 
     filas_pref = parse_preferencias(paths, snapshot_date, ncm8_a_sim)
     conteos["preferencias"] = _reemplazar(
-        connection, "preferencias", snapshot_date, filas_pref, 15
+        connection, "preferencias", snapshot_date, filas_pref, 15,
+        endpoint="preferencias", paths=paths,
     )
 
     filas_interv = parse_intervenciones(paths, snapshot_date)
     conteos["intervenciones"] = _reemplazar(
-        connection, "intervenciones", snapshot_date, filas_interv, 16
+        connection, "intervenciones", snapshot_date, filas_interv, 16,
+        endpoint="intervenciones", paths=paths,
     )
 
     # Indices para armar la tabla ancha.
@@ -520,9 +567,19 @@ def materializar(
             )
 
     conteos["snapshots"] = _reemplazar(
-        connection, "snapshots", snapshot_date, filas_snapshot, 34
+        connection, "snapshots", snapshot_date, filas_snapshot, 34,
+        endpoint="tributaciones", paths=paths,
     )
 
+    if not filas_nomenclador and not _hay_crudo(paths, "tree"):
+        previas = _filas_previas(connection, "nomenclador", snapshot_date)
+        if previas:
+            raise CrudoAusente(
+                f"No hay crudo de `tree` en {paths.endpoint_dir('tree')}, pero "
+                f"`nomenclador` ya tiene {previas:,} filas del {snapshot_date}. "
+                "Parsear ahora las borraria. Restaura el crudo completo del "
+                f"snapshot (release `raw-{snapshot_date}`) antes de reparsear."
+            )
     connection.execute(
         "DELETE FROM nomenclador WHERE fecha_snapshot = ?", [snapshot_date]
     )

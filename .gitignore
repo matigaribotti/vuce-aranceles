@@ -20,3 +20,6 @@ data/out/*.csv
 *.egg-info/
 build/
 dist/
+
+# Tarballs del crudo que armaron los workflows
+raw-*.tar.gz

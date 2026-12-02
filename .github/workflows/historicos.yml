@@ -1,0 +1,159 @@
+name: Historicos (serie retrospectiva)
+
+# Completa `/posiciones/historicos`, que es la historia de cambios de cada
+# posicion segun VUCE y lo que siembra la serie hacia atras hasta 2021.
+#
+# Corre desde un runner de GitHub y no desde una IP residencial a proposito.
+# Este endpoint y el de intervenciones son los dos que se degradan bajo uso
+# sostenido, y son exactamente los dos que nos hicieron ganar un 403 del WAF
+# (LIMITES_API.md seccion 0). Desde un runner, una medicion corta dio ratio
+# 1,00 a 8,5 req/s; si igual se degrada, el breaker abandona solo.
+#
+# Reanudable: lo ya descargado esta en `fetch_log`, asi que relanzarlo retoma
+# donde quedo sin volver a pedir una sola posicion.
+
+on:
+  workflow_dispatch:
+    inputs:
+      fecha:
+        description: "Snapshot al que pertenece la descarga (YYYY-MM-DD)"
+        required: true
+        default: "2026-12-01"
+      max_minutos:
+        description: "Presupuesto de tiempo. Al agotarse corta limpio"
+        required: false
+        default: "300"
+      max_rps:
+        description: "Techo de requests por segundo"
+        required: false
+        default: "8"
+
+concurrency:
+  group: vuce-snapshot
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  historicos:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -e .
+
+      - name: Verificar que la IP del runner no este bloqueada
+        env:
+          VUCE_CONTACT_EMAIL: ${{ vars.VUCE_CONTACT_EMAIL }}
+        run: vuce smoke
+
+      # Las dos restauraciones son obligatorias. Si el warehouse no esta y el
+      # job arranca de cero, al final subiria un warehouse vacio como estado
+      # oficial y los snapshots ya materializados quedarian fuera del circuito.
+      - name: Restaurar el warehouse
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p data
+          gh release download warehouse --pattern warehouse.duckdb --dir data --clobber
+          ls -la data/warehouse.duckdb
+
+      # `vuce parse` borra las filas del snapshot y las reinserta desde el
+      # crudo, asi que necesita el crudo COMPLETO, no solo el de historicos.
+      # Sin el, aborta con CrudoAusente antes de tocar el warehouse.
+      - name: Restaurar el crudo completo del snapshot
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p data/raw
+          gh release download "raw-${{ inputs.fecha }}" \
+            --pattern "raw-${{ inputs.fecha }}.tar.gz" --dir . --clobber
+          tar -xzf "raw-${{ inputs.fecha }}.tar.gz" -C data/raw
+          du -sh "data/raw/${{ inputs.fecha }}"
+
+      - name: Cuanto falta antes de arrancar
+        run: |
+          python - <<'PY'
+          import duckdb, os
+          fecha = os.environ["FECHA"]
+          con = duckdb.connect("data/warehouse.duckdb", read_only=True)
+          ya = con.execute(
+              "SELECT COUNT(*) FROM fetch_log WHERE snapshot_date = ? "
+              "AND endpoint = 'historicos' AND status = 'ok'", [fecha]
+          ).fetchone()[0]
+          total = con.execute(
+              "SELECT COUNT(*) FROM nomenclador WHERE fecha_snapshot = ?", [fecha]
+          ).fetchone()[0]
+          print(f"posiciones del snapshot: {total:,}")
+          print(f"historicos ya descargados: {ya:,}")
+          print(f"faltan: {total - ya:,}")
+          PY
+        env:
+          FECHA: ${{ inputs.fecha }}
+
+      - name: Descargar historicos
+        env:
+          VUCE_CONTACT_EMAIL: ${{ vars.VUCE_CONTACT_EMAIL }}
+          VUCE_MAX_RPS: ${{ inputs.max_rps }}
+        run: |
+          vuce snapshot --date ${{ inputs.fecha }} --only historicos \
+            --max-minutes ${{ inputs.max_minutos }}
+
+      - name: Rematerializar
+        run: |
+          vuce parse --date ${{ inputs.fecha }}
+          vuce vigencias
+          vuce export --date ${{ inputs.fecha }}
+          vuce report --date ${{ inputs.fecha }}
+
+      # Ultima red antes de publicar: si la rematerializacion dejo el snapshot
+      # con menos filas de las que tenia, algo salio mal y no se sube nada.
+      - name: Verificar que el warehouse no se haya vaciado
+        run: |
+          python - <<'PY'
+          import duckdb, os, sys
+          fecha = os.environ["FECHA"]
+          con = duckdb.connect("data/warehouse.duckdb", read_only=True)
+          minimos = {"snapshots": 60000, "tributos": 350000, "nomenclador": 30000}
+          problemas = []
+          for tabla, minimo in minimos.items():
+              n = con.execute(
+                  f"SELECT COUNT(*) FROM {tabla} WHERE fecha_snapshot = ?", [fecha]
+              ).fetchone()[0]
+              print(f"{tabla}: {n:,} filas (minimo esperado {minimo:,})")
+              if n < minimo:
+                  problemas.append(f"{tabla} quedo con {n:,} filas")
+          vig = con.execute("SELECT COUNT(*) FROM vigencias").fetchone()[0]
+          hist = con.execute("SELECT COUNT(*) FROM historicos_nomenclador").fetchone()[0]
+          print(f"vigencias: {vig:,} intervalos")
+          print(f"historicos_nomenclador: {hist:,} registros")
+          if problemas:
+              print("::error::" + "; ".join(problemas))
+              sys.exit(1)
+          PY
+        env:
+          FECHA: ${{ inputs.fecha }}
+
+      - name: Publicar warehouse y crudo
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tar -czf "raw-${{ inputs.fecha }}.tar.gz" -C data/raw "${{ inputs.fecha }}"
+          gh release upload "raw-${{ inputs.fecha }}" \
+            "raw-${{ inputs.fecha }}.tar.gz" --clobber
+          gh release upload warehouse data/warehouse.duckdb --clobber
+
+      - name: Commitear reporte y exports
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f reports/ data/out/*.parquet
+          git diff --staged --quiet || {
+            git commit -m "Historicos ${{ inputs.fecha }}: reporte y exports"
+            git push
+          }

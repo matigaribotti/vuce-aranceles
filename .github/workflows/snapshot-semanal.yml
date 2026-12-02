@@ -69,8 +69,13 @@ jobs:
           mkdir -p data
           if gh release download warehouse --pattern warehouse.duckdb --dir data --clobber 2>/dev/null; then
             echo "Warehouse restaurado ($(du -h data/warehouse.duckdb | cut -f1))"
+          elif gh release view warehouse >/dev/null 2>&1; then
+            # El release existe pero la descarga fallo. Arrancar de cero aca
+            # publicaria un warehouse vacio como estado oficial.
+            echo "::error::El release warehouse existe pero no se pudo descargar. Se aborta para no publicar un warehouse vacio."
+            exit 1
           else
-            echo "Sin warehouse previo: primera corrida"
+            echo "Sin release warehouse: primera corrida del proyecto"
             vuce init
           fi
 
