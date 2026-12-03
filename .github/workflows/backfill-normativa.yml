@@ -39,6 +39,10 @@ jobs:
           gh release download warehouse --pattern warehouse.duckdb --dir data --clobber
           gh release download "raw-${{ inputs.fecha }}" --pattern "*.tar.gz" --dir . --clobber
           tar -xzf "raw-${{ inputs.fecha }}.tar.gz" -C data/raw
+          # Un tar armado en macOS arrastra companeros AppleDouble `._*` que
+          # GNU tar escribe como archivos comunes y rompen el glob de shards.
+          find data/raw -name '._*' -delete
+          vuce verificar-crudo --date ${{ inputs.fecha }}
 
       - name: Backfill
         env:

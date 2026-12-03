@@ -67,6 +67,10 @@ jobs:
           mkdir -p data/raw
           gh release download "raw-$FECHA" --pattern "raw-$FECHA.tar.gz" --dir . --clobber
           tar -xzf "raw-$FECHA.tar.gz" -C data/raw
+          # Un tar armado en macOS arrastra companeros AppleDouble `._*` que
+          # GNU tar escribe como archivos comunes y rompen el glob de shards.
+          find data/raw -name '._*' -delete
+          vuce verificar-crudo --date $FECHA
 
       # Un tramo de 150 min. Si no alcanza, el comando corta limpio y el
       # tramo del dia siguiente retoma exactamente donde quedo.

@@ -18,7 +18,7 @@ from vuce.config import (
 )
 from vuce.fetch import FetchLog
 from vuce.http import VuceClient
-from vuce.raw import RawWriter
+from vuce.raw import RawWriter, verificar_shards
 
 log = logging.getLogger("vuce")
 
@@ -184,6 +184,21 @@ def cmd_vigencias(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_verificar_crudo(args: argparse.Namespace) -> int:
+    """Lee todos los shards del snapshot y aborta si alguno esta ilegible.
+
+    Se corre antes de una descarga larga sobre un crudo que acaba de llegar de
+    otra maquina. Si el crudo esta roto, `vuce parse` se cae al final y las
+    horas de descarga que haya en el medio se pierden.
+    """
+    snapshot_date = _fecha(args.date)
+    paths = SnapshotPaths(snapshot_date)
+    conteos = verificar_shards(paths.root)
+    for endpoint, lineas in conteos.items():
+        print(f"  {endpoint:<24} {lineas:,} respuestas")
+    return 0
+
+
 def cmd_validate(args: argparse.Namespace) -> int:
     snapshot_date = _fecha(args.date)
     _configurar_logging(snapshot_date, args.verbose)
@@ -295,6 +310,13 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("vigencias", help="Reconstruye la tabla vigencias")
     comun(p)
     p.set_defaults(func=cmd_vigencias)
+
+    p = sub.add_parser(
+        "verificar-crudo",
+        help="Lee todos los shards del snapshot y falla si alguno esta roto",
+    )
+    comun(p)
+    p.set_defaults(func=cmd_verificar_crudo)
 
     p = sub.add_parser("validate", help="Valida un snapshot")
     comun(p)

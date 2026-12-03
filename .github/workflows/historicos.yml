@@ -74,7 +74,19 @@ jobs:
           gh release download "raw-${{ inputs.fecha }}" \
             --pattern "raw-${{ inputs.fecha }}.tar.gz" --dir . --clobber
           tar -xzf "raw-${{ inputs.fecha }}.tar.gz" -C data/raw
+          # Un tar armado en macOS sobre archivos con atributos extendidos
+          # arrastra companeros AppleDouble `._*`. macOS los absorbe al
+          # desempaquetar, GNU tar los escribe como archivos comunes, y
+          # `._01.ndjson.gz` entra en el glob de shards y no es gzip.
+          find data/raw -name '._*' -delete
           du -sh "data/raw/${{ inputs.fecha }}"
+
+      # Leer el crudo ahora y no al rematerializar. Un crudo roto descubierto
+      # despues de la descarga tira a la basura las horas que llevo bajarla:
+      # fue exactamente lo que paso en la corrida 46969702167.
+      - name: Verificar el crudo restaurado
+        id: crudo
+        run: vuce verificar-crudo --date ${{ inputs.fecha }}
 
       - name: Cuanto falta antes de arrancar
         run: |
@@ -103,6 +115,23 @@ jobs:
         run: |
           vuce snapshot --date ${{ inputs.fecha }} --only historicos \
             --max-minutes ${{ inputs.max_minutos }}
+
+      # Se guarda lo descargado antes de rematerializar, no despues. Bajar no
+      # destruye nada (solo appendea shards y filas de `fetch_log`), asi que
+      # publicar aca es seguro y deja la corrida reanudable desde otro runner.
+      # Corre aun si la descarga se cayo: si el WAF devuelve un 403 a mitad de
+      # camino, lo que entro hasta ese momento igual queda guardado.
+      # La condicion es que el crudo restaurado estuviera sano: si no lo
+      # estaba, lo que hay en disco no debe sobrescribir el asset bueno.
+      - name: Guardar lo descargado
+        if: always() && steps.crudo.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tar -czf "raw-${{ inputs.fecha }}.tar.gz" -C data/raw "${{ inputs.fecha }}"
+          gh release upload "raw-${{ inputs.fecha }}" \
+            "raw-${{ inputs.fecha }}.tar.gz" --clobber
+          gh release upload warehouse data/warehouse.duckdb --clobber
 
       - name: Rematerializar
         run: |
@@ -139,14 +168,12 @@ jobs:
         env:
           FECHA: ${{ inputs.fecha }}
 
-      - name: Publicar warehouse y crudo
+      # El crudo no cambia al rematerializar, asi que solo se vuelve a subir el
+      # warehouse, ahora con las tablas derivadas reconstruidas.
+      - name: Publicar el warehouse rematerializado
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          tar -czf "raw-${{ inputs.fecha }}.tar.gz" -C data/raw "${{ inputs.fecha }}"
-          gh release upload "raw-${{ inputs.fecha }}" \
-            "raw-${{ inputs.fecha }}.tar.gz" --clobber
-          gh release upload warehouse data/warehouse.duckdb --clobber
+        run: gh release upload warehouse data/warehouse.duckdb --clobber
 
       - name: Commitear reporte y exports
         run: |

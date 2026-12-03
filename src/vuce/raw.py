@@ -81,3 +81,44 @@ def read_endpoint(snapshot_root: Path, endpoint: str) -> Iterator[dict[str, obje
         return
     for path in sorted(directory.glob("*.ndjson.gz")):
         yield from read_shard(path)
+
+
+class CrudoIlegible(RuntimeError):
+    """Hay shards que no se pueden leer como gzip.
+
+    Importa detectarlo antes de una corrida larga y no al parsear: un crudo
+    que viaja entre maquinas puede llegar roto, y descubrirlo recien al
+    rematerializar tira a la basura las horas de descarga que ya se hicieron.
+
+    Caso real del 2026-12-02: el tar del crudo se armo en macOS sobre archivos
+    con atributos extendidos de Dropbox, asi que incluyo 699 companeros
+    AppleDouble `._*.ndjson.gz`. macOS los absorbe al desempaquetar; GNU tar
+    los escribe como archivos comunes, y `._01.ndjson.gz` entra en el glob de
+    shards y empieza con la firma 00 05 16 07 en vez de la de gzip.
+    """
+
+
+def verificar_shards(snapshot_root: Path) -> dict[str, int]:
+    """Lee cada shard del snapshot y devuelve cuantas lineas tiene cada endpoint.
+
+    Leer es la unica verificacion que vale: el tamanio y la cantidad de
+    archivos no distinguen un shard sano de uno truncado.
+    """
+    if not snapshot_root.is_dir():
+        raise CrudoIlegible(f"No existe el crudo en {snapshot_root}")
+    conteos: dict[str, int] = {}
+    ilegibles: list[str] = []
+    for directory in sorted(p for p in snapshot_root.iterdir() if p.is_dir()):
+        lineas = 0
+        for path in sorted(directory.glob("*.ndjson.gz")):
+            try:
+                lineas += sum(1 for _ in read_shard(path))
+            except (OSError, gzip.BadGzipFile, json.JSONDecodeError) as exc:
+                ilegibles.append(f"{path.name} en {directory.name}: {exc}")
+        conteos[directory.name] = lineas
+    if ilegibles:
+        raise CrudoIlegible(
+            f"{len(ilegibles)} shards ilegibles en {snapshot_root}:\n  "
+            + "\n  ".join(ilegibles[:20])
+        )
+    return conteos
