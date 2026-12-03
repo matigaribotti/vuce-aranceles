@@ -1,15 +1,62 @@
 # Límites operativos de la API de VUCE
 
-Lo que aprendimos empujando la API de verdad, en tres corridas: **2026-09-10**,
-**2026-12-01** y **2026-12-02**.
+Lo que aprendimos empujando la API de verdad, en cuatro corridas:
+**2026-09-10**, **2026-12-01**, **2026-12-02** y **2026-12-03**.
 
 Las secciones 1 y 2 son de la primera corrida y **quedaron superadas**: están
 abajo tal cual se escribieron, porque muestran qué creíamos con un solo caso de
-evidencia, pero el modelo correcto es el de la sección 0.
+evidencia. La sección 0 también quedó corregida por la corrida del 2026-12-03,
+que está primero porque es la medición más fuerte que tenemos.
+
+---
+
+## -1. Corrección del 2026-12-03: la tasa de error no alcanza para explicar el bloqueo
+
+La sección 0 concluye que el 403 lo dispara la tasa de reintentos y no el
+volumen. **La corrida del 2026-12-03 refuta la primera mitad de esa frase.**
+
+`historicos` corrió completo desde un runner de GitHub Actions: 26.537
+posiciones en 3 h 13 m, cero fallas permanentes, sin un solo 403. Y el ratio de
+intentos fue **2,42**, prácticamente idéntico al 2,47 que el 2026-12-02 nos
+costó un bloqueo en 44 minutos desde la conexión de casa.
+
+| fecha | origen | requests | intentos/fila | resultado |
+|---|---|---:|---:|---|
+| 2026-12-02 | IP residencial | 16.054 | 2,47 | **403 a los 44 min** |
+| 2026-12-03 | runner de Actions | 64.297 | **2,42** | sin bloqueo, 3 h 13 m |
+
+Con el mismo ratio y **cuatro veces el volumen**, no hubo bloqueo. Entonces el
+ratio no es la causa: es una propiedad del endpoint, que se degrada igual
+pidiéndole desde donde sea.
+
+### Qué queda en pie y qué no
+
+- **En pie:** el ratio ~2,4 de `historicos` es intrínseco al endpoint, y el
+  breaker que escala y abandona sigue siendo necesario (sin él la corrida del
+  2026-12-02 insistió 27 veces contra un endpoint caído).
+- **Caído:** que la tasa de error *dispare* el bloqueo. No lo dispara sola.
+- **No sabemos** por qué una sí y la otra no. La única variable que cambió es
+  la IP de origen, y lo esperable sería lo contrario: los WAF suelen tratar
+  peor a una IP de centro de datos que a una residencial. No tenemos evidencia
+  para afirmar el mecanismo, y tres correcciones seguidas sobre este tema son
+  razón suficiente para no proponer una cuarta hipótesis sin medirla.
+
+### Regla operativa, que no depende del mecanismo
+
+`historicos` e `intervenciones` se corren **desde Actions**, nunca desde la
+conexión de casa. Eso está medido: dos de dos bloqueos desde casa, cero de uno
+desde Actions sobre cuatro veces el volumen. La IP de casa quedó bloqueada
+mientras un runner obtenía token y HTTP 200 en el mismo momento, así que el
+bloqueo es por IP y correr desde Actions no arriesga el acceso propio.
 
 ---
 
 ## 0. Qué dispara el bloqueo: la tasa de error, no el volumen
+
+> **CORREGIDA por la sección -1.** El 2026-12-03 un ratio de 2,42 sobre cuatro
+> veces el volumen no produjo bloqueo. La parte de esta sección que sigue
+> siendo válida es que el volumen limpio no bloquea; la que no, que la tasa de
+> error alcance para explicar el 403.
 
 Tres corridas, y la variable que las separa no es el tamaño.
 

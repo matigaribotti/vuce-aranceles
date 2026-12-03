@@ -9,6 +9,50 @@ Append-only. Ninguna entrada se reescribe.
 
 ---
 
+## 2026-12-03
+
+**La serie retrospectiva está completa.** `historicos` pasó de 6.500 a 33.037
+posiciones bajo el snapshot `2026-12-01`, bajadas desde un runner de GitHub
+Actions.
+
+| tabla | antes | ahora |
+|---|---:|---:|
+| `historicos_nomenclador` | 7.323 | **84.066** |
+| `vigencias` | 75.231 | **153.838** |
+
+`vigencias` más que duplicó: 117.734 intervalos vienen de la serie
+retrospectiva y 36.104 de snapshots propios. El panel ahora arranca el
+**2021-02-05** en lugar del 2026-09-10.
+
+Recordatorio para la estimación: en los intervalos con `fuente_vigencia =
+'historicos'` las columnas tributarias (IVA, percepciones, tasa de estadística)
+son NULL porque **no fueron observadas**, no porque valgan cero.
+
+### El bloqueo no se explica por la tasa de error
+
+Mismo ratio de intentos (2,42 contra 2,47), cuatro veces el volumen, sin
+bloqueo. Corrige la conclusión del 2026-12-02. Detalle en
+[LIMITES_API.md](LIMITES_API.md) sección -1.
+
+### Dos huecos conocidos en la serie retrospectiva
+
+1. **113 posiciones** contestan HTTP 200 con cuerpo vacío de forma consistente.
+   La API usa esa respuesta para "sin historial registrado", así que en el
+   panel no tienen intervalos retrospectivos. **No debe leerse como "no
+   cambiaron"**: hay que volver a consultarlas en el próximo snapshot antes de
+   tratarlas como dato cerrado.
+2. **2 posiciones** (`3003.90.72.600A` y `3003.90.73.300R`) perdieron su
+   historia por un defecto del parseo, ya corregido. La API devolvió 1.352 y
+   1.349 caracteres de historia el 2026-12-02 y vacío el 2026-12-03, y la regla
+   de deduplicación se quedaba con la última aparición. Ahora se queda con la
+   última **que trae cuerpo**: un cuerpo vacío es ausencia de evidencia y no
+   refuta lo ya observado. Se recuperan al rematerializar.
+
+Ese mismo defecto implica que **la respuesta vacía es intermitente**, no
+determinística. Es la razón por la que el punto 1 queda abierto.
+
+---
+
 ## 2026-12-02
 
 Corrida de `historicos` **bloqueada por el WAF a los 44 minutos**. No agrega

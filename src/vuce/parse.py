@@ -83,11 +83,29 @@ def _payload(record: dict[str, Any]) -> Any:
 
 
 def _latest(records: Iterator[dict[str, Any]]) -> dict[tuple[str, str], dict[str, Any]]:
-    """Ultimo registro por clave. Tras un corte y reanudacion puede haber
-    claves repetidas en el shard; vale la ultima escrita."""
+    """Mejor registro por clave: la ultima respuesta que trae cuerpo.
+
+    Tras un corte y reanudacion la misma clave puede aparecer varias veces en
+    el shard, y la regla no puede ser "vale la ultima". La API contesta 200 con
+    cuerpo vacio de forma intermitente: `3003.90.72.600A` devolvio 1.352
+    caracteres de historia el 2026-12-02 y vacio el 2026-12-03, y quedarse con
+    la ultima borro su historia entera del panel.
+
+    Un cuerpo con datos es evidencia; un cuerpo vacio es ausencia de evidencia,
+    y la ausencia no refuta lo que ya se observo. Si todas las apariciones
+    estan vacias se guarda la ultima, que es lo unico que hay.
+    """
     out: dict[tuple[str, str], dict[str, Any]] = {}
     for record in records:
-        out[(str(record["posicion_sim"]), str(record["operacion"]))] = record
+        clave = (str(record["posicion_sim"]), str(record["operacion"]))
+        previo = out.get(clave)
+        if (
+            previo is not None
+            and not str(record["body"]).strip()
+            and str(previo["body"]).strip()
+        ):
+            continue
+        out[clave] = record
     return out
 
 
