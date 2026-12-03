@@ -133,15 +133,16 @@ jobs:
             "raw-${{ inputs.fecha }}.tar.gz" --clobber
           gh release upload warehouse data/warehouse.duckdb --clobber
 
-      - name: Rematerializar
-        run: |
-          vuce parse --date ${{ inputs.fecha }}
-          vuce vigencias
-          vuce export --date ${{ inputs.fecha }}
-          vuce report --date ${{ inputs.fecha }}
+      # Separado de `vigencias` y del export a proposito. El parseo tarda hora y
+      # media de CPU y no se puede retomar a medias: si se cae un paso
+      # posterior, lo parseado tiene que estar guardado ya. Es el mismo error
+      # que costo la corrida 47003615257, donde `vuce vigencias` se cayo con las
+      # tablas del snapshot recien reconstruidas y sin publicar.
+      - name: Rematerializar las tablas del snapshot
+        run: vuce parse --date ${{ inputs.fecha }}
 
-      # Ultima red antes de publicar: si la rematerializacion dejo el snapshot
-      # con menos filas de las que tenia, algo salio mal y no se sube nada.
+      # Red antes de publicar: si la rematerializacion dejo el snapshot con
+      # menos filas de las que tenia, algo salio mal y no se sube nada.
       - name: Verificar que el warehouse no se haya vaciado
         run: |
           python - <<'PY'
@@ -169,8 +170,19 @@ jobs:
           FECHA: ${{ inputs.fecha }}
 
       # El crudo no cambia al rematerializar, asi que solo se vuelve a subir el
-      # warehouse, ahora con las tablas derivadas reconstruidas.
+      # warehouse, ahora con las tablas del snapshot reconstruidas.
       - name: Publicar el warehouse rematerializado
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload warehouse data/warehouse.duckdb --clobber
+
+      - name: Reconstruir vigencias y exportar
+        run: |
+          vuce vigencias
+          vuce export --date ${{ inputs.fecha }}
+          vuce report --date ${{ inputs.fecha }}
+
+      - name: Publicar el warehouse con vigencias
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload warehouse data/warehouse.duckdb --clobber

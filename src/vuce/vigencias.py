@@ -76,6 +76,37 @@ def _estado_desde_historico(fila: dict[str, object], operacion: str) -> tuple:
     return tuple(valores)
 
 
+def _colapsar_misma_fecha(lista: list[tuple]) -> list[tuple]:
+    """Deja un solo evento por fecha, el ultimo, sobre una lista ya ordenada.
+
+    Un mismo dia puede traer dos estados distintos: VUCE fecha un cambio
+    retrospectivo justo el dia de un snapshot propio. El evento retrospectivo
+    trae solo las variables del nomenclador y el snapshot trae el vector
+    completo, asi que son estados distintos con la misma fecha, y `vigencias`
+    tiene clave primaria (posicion, operacion, valid_from). Asi corto la corrida
+    47003615257.
+
+    Un intervalo de duracion cero no es un estado observable, asi que gana el
+    ultimo del dia, que por el orden de los eventos es el del snapshot: es el
+    vector completo y es observacion propia. El motivo se conserva del evento
+    que lo trae, porque explica el cambio que arranca ese dia y el snapshot no
+    lo registra.
+
+    Colapsar antes de armar los intervalos y no durante evita un caso borde:
+    si el estado del snapshot coincide con el del intervalo anterior, el cambio
+    nunca existio y el intervalo no debe partirse. El bucle que sigue ya
+    descarta hashes repetidos consecutivos, pero solo si los ve consecutivos.
+    """
+    colapsados: list[tuple] = []
+    for evento in lista:
+        if colapsados and colapsados[-1][0] == evento[0]:
+            motivo = evento[6] if evento[6] is not None else colapsados[-1][6]
+            colapsados[-1] = (*evento[:6], motivo)
+        else:
+            colapsados.append(evento)
+    return colapsados
+
+
 def construir(connection: duckdb.DuckDBPyConnection) -> int:
     connection.execute("DELETE FROM vigencias")
 
@@ -133,7 +164,9 @@ def construir(connection: duckdb.DuckDBPyConnection) -> int:
         lista.sort(key=lambda e: (e[0], e[1]))
         anterior_hash: str | None = None
         pendiente: list[object] | None = None
-        for fecha, _, fuente, valores, unidad, descripcion, motivo in lista:
+        for fecha, _, fuente, valores, unidad, descripcion, motivo in _colapsar_misma_fecha(
+            lista
+        ):
             actual = _hash(valores, unidad)
             if actual == anterior_hash:
                 continue
