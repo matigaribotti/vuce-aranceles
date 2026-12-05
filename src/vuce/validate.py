@@ -94,6 +94,50 @@ def _cobertura(
     return chequeos
 
 
+def _historia_no_medida(
+    connection: duckdb.DuckDBPyConnection, snapshot_date: date
+) -> list[Chequeo]:
+    """Posiciones cuya historia retrospectiva no se pudo medir.
+
+    No es lo mismo que una request fallida: estas contestaron HTTP 200, pero
+    con el cuerpo vacio, que no es una respuesta. Aparecen en el panel como si
+    no hubieran cambiado nunca, o sea como falsos controles, asi que tienen que
+    salir en el reporte y no quedar enterradas en una cobertura del 100%.
+    """
+    filas = connection.execute(
+        "SELECT estado, count(*) FROM historicos_cobertura "
+        "WHERE fecha_snapshot = ? GROUP BY 1",
+        [snapshot_date],
+    ).fetchall()
+    if not filas:
+        return []
+    conteo = {str(estado): int(n) for estado, n in filas}
+    no_medidas = conteo.get("no_medido", 0)
+    total = sum(conteo.values())
+    if not no_medidas:
+        return [
+            Chequeo(
+                "historia_no_medida",
+                OK,
+                "0",
+                f"Las {total:,} posiciones contestaron algo: "
+                f"{conteo.get('con_historia', 0):,} con historia y "
+                f"{conteo.get('sin_cambios', 0):,} declaradas sin cambios",
+            )
+        ]
+    return [
+        Chequeo(
+            "historia_no_medida",
+            WARNING,
+            str(no_medidas),
+            f"{no_medidas:,} de {total:,} posiciones contestaron HTTP 200 con el "
+            "cuerpo vacio, que no es una respuesta: su historia no se midio. "
+            "**No leerlas como sin cambios.** Se reintentan con "
+            "`vuce historicos-pendientes --reintentar`",
+        )
+    ]
+
+
 def _fallas(
     connection: duckdb.DuckDBPyConnection, snapshot_date: date
 ) -> list[Chequeo]:
@@ -292,6 +336,7 @@ def validar(
 ) -> list[Chequeo]:
     chequeos: list[Chequeo] = []
     chequeos += _cobertura(connection, snapshot_date, universo)
+    chequeos += _historia_no_medida(connection, snapshot_date)
     chequeos += _fallas(connection, snapshot_date)
     chequeos += _rango_alicuotas(connection, snapshot_date)
     chequeos += _altas_bajas(connection, snapshot_date)

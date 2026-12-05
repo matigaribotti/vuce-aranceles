@@ -9,6 +9,93 @@ Append-only. Ninguna entrada se reescribe.
 
 ---
 
+## 2026-12-05 (segunda entrada): trazabilidad de posiciones y cobertura de la historia
+
+Cuatro cambios de estructura, ninguno de ellos una corrección de datos ya
+publicados: nada de lo que había se reescribió.
+
+### 1. Universo de posiciones con trazabilidad
+
+Dos tablas nuevas, `posiciones_vigencia` y `correspondencias`. La primera dice
+desde y hasta cuándo existió cada posición; la segunda, con qué posiciones se
+corresponde una que se partió, se fusionó o se recodificó.
+
+Cada observación sigue guardada bajo la posición que tenía **en el momento del
+registro** —la única forma de que siga siendo cierta—, y estas tablas son el
+puente para traducirla al universo de cualquier otro momento.
+
+Dos advertencias que viven en el esquema y no en la cabeza de nadie:
+
+- La vigencia se observa **a resolución de snapshot**. Una posición que aparece
+  entre el 10 de septiembre y el 1 de diciembre figura desde el 1 de diciembre;
+  la fecha real está en algún punto de esos 82 días y no se interpola.
+- `desde_censurada` marca los 33.036 intervalos cuyo inicio es la fecha en que
+  el dataset empezó a mirar y no la fecha en que la posición nació. Sin esa
+  marca, cualquier cálculo de antigüedad da un número inventado.
+
+**Las correspondencias son inferidas y la tabla lo dice.** ARCA no publica tabla
+de correlación: su zip trae el nomenclador, las notas de capítulo y los sufijos,
+nada más. La columna `metodo` distingue `descripcion_identica` de `mismo_ncm8`, y
+`prefijo_comun` cuenta cuántos caracteres comparten las dos descripciones **para
+que el umbral de confianza lo elija quien analiza**. El único caso del dataset
+hasta hoy: `9503.00.80.100A` ("Squeezy/Squeeze/Squishy o similares") se partió en
+`9503.00.80.110D` ("Squeezy Dumplings", 81 caracteres en común) y
+`9503.00.80.190E` ("Los demás", cero). `2306.90.90.000N` se dio de baja sin
+sucesor visible y no genera fila, que también es información.
+
+### 2. La API tiene dos formas de no decir nada, y sólo una es una respuesta
+
+Tabla nueva `historicos_cobertura`. Hasta ahora una posición que contestaba `[]`
+y una que contestaba con el cuerpo vacío terminaban igual en el panel: cero
+eventos, indistinguibles.
+
+| `estado` | contestó | cómo leerlo | 2026-12-01 |
+|---|---|---|---:|
+| `con_historia` | lista con eventos | hay historia | 32.920 |
+| `sin_cambios` | `[]` | la API **afirma** que no hay | 4 |
+| `no_medido` | HTTP 200, cuerpo vacío | **no se sabe** | 113 |
+
+Que el cuerpo vacío es un fallo y no un dato está medido: **11 posiciones que en
+el snapshot 2026-09-10 contestaron con historia real contestaron vacío en el
+2026-12-01**. Su historia la tenemos sólo porque el pase de septiembre alcanzó a
+capturarla. Leer las 113 como "no cambiaron" sería meter falsos controles en el
+panel.
+
+El validador las reporta como aviso en vez de dejarlas enterradas bajo una
+cobertura del 100%, y `vuce historicos-pendientes --reintentar` las vuelve a
+pedir. Quedan pendientes hasta que contesten algo, aunque sea `[]`.
+
+**Corolario sobre `historicos`: no es un backfill que se cierra.** El pase del
+2026-12-01 trajo 646 eventos de 220 posiciones fechados **entre** nuestros dos
+snapshots. Por nuestra cuenta sólo sabríamos que esos cambios ocurrieron en una
+ventana de 82 días; la serie retrospectiva da el día exacto y la norma. Para un
+event study esa diferencia es la identificación. El endpoint pasa a correr en
+cada snapshot.
+
+### 3. Normativa acotada por tributo
+
+`normativa.yml` reemplaza a `backfill-normativa.yml`: corre en tramos
+encadenados y acepta `clusters`. Cada cluster de `tributos` es un tributo
+distinto, así que la norma se puede pedir por tributo: el alias `importacion`
+son **99.083 tuplas de las 225.770** del universo completo. Entran el derecho
+extrazona e intrazona, el AEC y las dos listas nacionales de excepciones al AEC;
+esas últimas no son un derecho cobrado pero son la norma por la que una posición
+se aparta del AEC, que es el objeto de estudio.
+
+### 4. El workflow mensual tenía una falla que el cron apagado tapaba
+
+`snapshot-mensual.yml` resolvía la fecha con `date -u +%F` y después pedía el
+crudo de ese día. El semanal corre los domingos y el día 1 del mes casi nunca
+cae domingo: en corrida automática se caía al restaurar 6 de cada 7 meses.
+Además rehacía las tablas en cada uno de sus cuatro tramos —2 h de CPU por
+tramo, tres tiradas— y publicaba datos a medio hacer como estado oficial.
+
+Se eliminó. El cron del día 1 vive ahora en `intervenciones.yml`, que rehace las
+tablas una sola vez y sólo con la descarga completa, y la fecha la resuelve
+leyendo el snapshot más reciente que existe en `nomenclador`.
+
+---
+
 ## 2026-12-05
 
 **Las intervenciones del snapshot 2026-12-01 están completas.** El endpoint

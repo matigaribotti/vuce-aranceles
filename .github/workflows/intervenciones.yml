@@ -214,6 +214,7 @@ jobs:
       - name: Reconstruir vigencias y exportar
         run: |
           vuce vigencias
+          vuce correspondencias
           vuce export --date ${{ needs.fecha.outputs.fecha }}
           vuce report --date ${{ needs.fecha.outputs.fecha }}
 

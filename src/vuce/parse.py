@@ -62,10 +62,11 @@ def _fecha(value: Any) -> date | None:
 def _payload(record: dict[str, Any]) -> Any:
     """Cuerpo decodificado de un registro crudo exitoso, o None.
 
-    Un HTTP 200 con cuerpo vacio es una respuesta legitima de la API: pasa en
-    `/posiciones/historicos/` para posiciones sin historial registrado. Se
-    trata como "sin datos". Un cuerpo no vacio que no parsea si es un problema
-    y corta la corrida con la posicion que lo causo.
+    Un HTTP 200 con cuerpo vacio devuelve None, igual que un no-200, porque en
+    los dos casos no hay nada que parsear. **No significa "sin datos"**: eso lo
+    dice `[]`, que si parsea y devuelve una lista vacia. La diferencia se
+    registra aparte, en `clasificar_historicos`. Un cuerpo no vacio que no
+    parsea si es un problema y corta la corrida con la posicion que lo causo.
     """
     if record.get("http_code") != 200:
         return None
@@ -317,6 +318,33 @@ def parse_historicos(paths: SnapshotPaths) -> list[CambioHistorico]:
                 )
             )
     return cambios
+
+
+ESTADOS_HISTORICOS = ("con_historia", "sin_cambios", "no_medido")
+
+
+def clasificar_historicos(paths: SnapshotPaths) -> dict[str, tuple[str, int]]:
+    """Que contesto el endpoint para cada posicion, no cuantos eventos trajo.
+
+    `[]` es una respuesta: la API afirma que no hay historia registrada. Un
+    cuerpo vacio no es una respuesta y no se puede leer como tal; quedo
+    demostrado cuando 11 posiciones que en el snapshot 2026-09-10 contestaron
+    con historia contestaron vacio en el 2026-12-01.
+
+    Sin esta distincion las dos terminan como cero eventos en el panel y una
+    posicion no medida se vuelve indistinguible de una que nunca cambio.
+    """
+    estados: dict[str, tuple[str, int]] = {}
+    for (posicion, _), record in _latest(read_endpoint(paths.root, "historicos")).items():
+        payload = _payload(record)
+        if not isinstance(payload, list):
+            estados[posicion] = ("no_medido", 0)
+        elif payload:
+            eventos = sum(1 for row in payload if _fecha(row.get("actualizado")) is not None)
+            estados[posicion] = ("con_historia", eventos)
+        else:
+            estados[posicion] = ("sin_cambios", 0)
+    return estados
 
 
 def parse_normativa(paths: SnapshotPaths, snapshot_date: date) -> list[tuple]:
@@ -610,7 +638,7 @@ def materializar(
     conteos["nomenclador"] = len(filas_nomenclador)
     log.info("  nomenclador: %d filas", len(filas_nomenclador))
 
-    conteos["historicos_nomenclador"] = _guardar_historicos(
+    conteos["historicos_nomenclador"] = materializar_historicos(
         connection, paths, snapshot_date
     )
 
@@ -618,11 +646,18 @@ def materializar(
     return conteos
 
 
-def _guardar_historicos(
+def materializar_historicos(
     connection: duckdb.DuckDBPyConnection, paths: SnapshotPaths, snapshot_date: date
 ) -> int:
     """Vuelca la serie retrospectiva. Es acumulativa entre snapshots: se
-    reemplaza por posicion, no por fecha de snapshot."""
+    reemplaza por posicion, no por fecha de snapshot.
+
+    Deja tambien la cobertura: que contesto el endpoint para cada posicion. Va
+    junto y no en otro paso porque se lee el mismo crudo y porque una serie sin
+    su cobertura no se puede interpretar: no se sabe que posiciones no cambiaron
+    y cuales no se midieron.
+    """
+    _guardar_cobertura(connection, paths, snapshot_date)
     cambios = parse_historicos(paths)
     if not cambios:
         return 0
@@ -661,6 +696,34 @@ def _guardar_historicos(
     connection.commit()
     log.info("  historicos_nomenclador: %d filas", len(filas))
     return len(filas)
+
+
+def _guardar_cobertura(
+    connection: duckdb.DuckDBPyConnection, paths: SnapshotPaths, snapshot_date: date
+) -> None:
+    estados = clasificar_historicos(paths)
+    if not estados:
+        return
+    connection.execute(
+        "DELETE FROM historicos_cobertura WHERE fecha_snapshot = ?", [snapshot_date]
+    )
+    filas = [
+        (snapshot_date, posicion, estado, eventos)
+        for posicion, (estado, eventos) in sorted(estados.items())
+    ]
+    for inicio in range(0, len(filas), BATCH):
+        connection.executemany(
+            "INSERT INTO historicos_cobertura VALUES (?, ?, ?, ?)",
+            filas[inicio : inicio + BATCH],
+        )
+    connection.commit()
+    from collections import Counter
+
+    conteo = Counter(estado for estado, _ in estados.values())
+    log.info(
+        "  historicos_cobertura: %s",
+        ", ".join(f"{k}={conteo.get(k, 0)}" for k in ESTADOS_HISTORICOS),
+    )
 
 
 def _claves_consultadas(paths: SnapshotPaths, endpoint: str) -> set[tuple[str, str]]:

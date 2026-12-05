@@ -9,14 +9,23 @@ import sys
 from datetime import date, datetime
 from pathlib import Path
 
-from vuce import export, normativa, pipeline, report, validate, vigencias, warehouse
+from vuce import (
+    correspondencias,
+    export,
+    normativa,
+    pipeline,
+    report,
+    validate,
+    vigencias,
+    warehouse,
+)
 from vuce.config import (
     LOGS_DIR,
     SnapshotPaths,
     advertir_sin_contacto,
     ensure_dirs,
 )
-from vuce.fetch import FetchLog
+from vuce.fetch import FetchLog, Task, chapter_of, run_tasks
 from vuce.http import VuceClient
 from vuce.raw import RawWriter, verificar_shards
 
@@ -182,6 +191,116 @@ def cmd_normativa(args: argparse.Namespace) -> int:
     return asyncio.run(run())
 
 
+def cmd_historicos_cobertura(args: argparse.Namespace) -> int:
+    """Rearma la serie retrospectiva y su cobertura desde el crudo.
+
+    Es el pedazo de `vuce parse` que toca `historicos`, aislado. Rearmar el
+    snapshot entero son dos horas de CPU y aca no hace falta: estas dos tablas
+    salen de los shards de un solo endpoint y no dependen del resto.
+    """
+    snapshot_date = _fecha(args.date)
+    _configurar_logging(snapshot_date, args.verbose)
+    from vuce.parse import materializar_historicos
+
+    with warehouse.connect() as connection:
+        filas = materializar_historicos(
+            connection, SnapshotPaths(snapshot_date), snapshot_date
+        )
+        conteo = connection.execute(
+            "SELECT estado, count(*) FROM historicos_cobertura "
+            "WHERE fecha_snapshot = ? GROUP BY 1 ORDER BY 2 DESC",
+            [snapshot_date],
+        ).fetchall()
+    print(f"historicos_nomenclador: {filas:,} filas")
+    for estado, n in conteo:
+        print(f"  {estado:<16}{n:>8,} posiciones")
+    return 0
+
+
+def cmd_correspondencias(args: argparse.Namespace) -> int:
+    """Reconstruye la vigencia de cada posicion y las correspondencias."""
+    _configurar_logging(_fecha(args.date), args.verbose)
+    with warehouse.connect() as connection:
+        intervalos, pares = correspondencias.construir(connection)
+    print(f"posiciones_vigencia: {intervalos:,} intervalos")
+    print(f"correspondencias:    {pares:,} pares")
+    return 0
+
+
+def cmd_historicos_pendientes(args: argparse.Namespace) -> int:
+    """Posiciones cuya historia quedo sin medir, y opcionalmente las reintenta.
+
+    `/posiciones/historicos` contesta a veces HTTP 200 con el cuerpo vacio, que
+    no es una respuesta: 11 posiciones que en el snapshot 2026-09-10
+    contestaron con historia contestaron vacio en el 2026-12-01. Esas quedan
+    como `no_medido` en `historicos_cobertura` y se vuelven a pedir hasta que
+    contesten algo, aunque sea `[]`.
+
+    Reintentar borra las filas `ok` de `fetch_log` de esas posiciones, porque
+    si no el fetcher las saltea por ya hechas. El crudo no se toca: los shards
+    son append-only y `_latest` ya se queda con la respuesta que trae cuerpo.
+
+    El pendiente se calcula leyendo el crudo y no la tabla `historicos_cobertura`.
+    La tabla la escribe el parseo, asi que depender de ella obligaria a parsear
+    antes de poder reintentar, y en una descarga nueva eso significa esperar dos
+    horas para enterarse de que 113 posiciones no contestaron. El crudo es la
+    fuente y esta disponible en cuanto termina de bajar.
+    """
+    snapshot_date = _fecha(args.date)
+    _configurar_logging(snapshot_date, args.verbose)
+    paths = SnapshotPaths(snapshot_date)
+    from vuce.parse import clasificar_historicos
+
+    async def run() -> int:
+        with warehouse.connect() as connection:
+            pendientes = sorted(
+                posicion
+                for posicion, (estado, _) in clasificar_historicos(paths).items()
+                if estado == "no_medido"
+            )
+            if not pendientes:
+                print(f"No hay posiciones sin medir en el snapshot {snapshot_date}.")
+                return 0
+            print(f"Posiciones sin medir: {len(pendientes):,}")
+            for posicion in pendientes[:20]:
+                print(f"  {posicion}")
+            if len(pendientes) > 20:
+                print(f"  ... y {len(pendientes) - 20:,} mas")
+            if not args.reintentar:
+                print("\nCorrer con --reintentar para volver a pedirlas.")
+                return 0
+
+            marcadores = ", ".join("?" * len(pendientes))
+            connection.execute(
+                "DELETE FROM fetch_log WHERE snapshot_date = ? "
+                f"AND endpoint = 'historicos' AND posicion_sim IN ({marcadores})",
+                [snapshot_date, *pendientes],
+            )
+            connection.commit()
+
+            fetch_log = FetchLog(connection, snapshot_date)
+            tasks = [
+                Task("historicos", posicion, "-", f"/posiciones/historicos/{posicion}",
+                     chapter_of(posicion))
+                for posicion in pendientes
+            ]
+            async with VuceClient(concurrency=args.concurrency or 5) as client:
+                stats = await run_tasks(
+                    client, RawWriter(), fetch_log, paths, "historicos", tasks
+                )
+            fetch_log.flush()
+            quedan = sum(
+                1
+                for _, (estado, _) in clasificar_historicos(paths).items()
+                if estado == "no_medido"
+            )
+            print(stats.resumen())
+            print(f"Siguen sin medir: {quedan:,} de las {len(pendientes):,} reintentadas")
+            return 0
+
+    return asyncio.run(run())
+
+
 def cmd_parse(args: argparse.Namespace) -> int:
     snapshot_date = _fecha(args.date)
     _configurar_logging(snapshot_date, args.verbose)
@@ -256,6 +375,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         args.dry_run = False
         cmd_normativa(args)
     cmd_vigencias(args)
+    cmd_correspondencias(args)
     cmd_export(args)
     cmd_report(args)
     return codigo
@@ -322,6 +442,29 @@ def build_parser() -> argparse.ArgumentParser:
         help="Clusters a pedir: 'importacion' o una lista como '3,5,6'. Por defecto todos",
     )
     p.set_defaults(func=cmd_normativa)
+
+    p = sub.add_parser(
+        "historicos-cobertura",
+        help="Rearma la serie retrospectiva y su cobertura sin reparsear el snapshot",
+    )
+    comun(p)
+    p.set_defaults(func=cmd_historicos_cobertura)
+
+    p = sub.add_parser(
+        "correspondencias",
+        help="Vigencia de cada posicion y correspondencias entre altas y bajas",
+    )
+    comun(p)
+    p.set_defaults(func=cmd_correspondencias)
+
+    p = sub.add_parser(
+        "historicos-pendientes",
+        help="Posiciones cuya historia quedo sin medir; --reintentar las vuelve a pedir",
+    )
+    comun(p)
+    p.add_argument("--reintentar", action="store_true")
+    p.add_argument("--concurrency", type=int)
+    p.set_defaults(func=cmd_historicos_pendientes)
 
     p = sub.add_parser("parse", help="Reconstruye las tablas derivadas desde data/raw")
     comun(p)

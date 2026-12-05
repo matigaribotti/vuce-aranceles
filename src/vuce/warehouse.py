@@ -207,6 +207,69 @@ CREATE TABLE IF NOT EXISTS historicos_nomenclador (
     PRIMARY KEY (posicion_sim, fecha)
 );
 
+-- Desde y hasta cuando existio cada posicion, a resolucion de snapshot. Sirve
+-- para reconstruir el universo de posiciones de un momento dado, que es lo que
+-- define la muestra de un analisis.
+--
+-- `valid_from` es el primer snapshot en que se observo y `valid_to` el primero
+-- en que ya no estaba: la fecha real del cambio esta en algun punto entre dos
+-- snapshots y no se interpola. `desde_censurada` marca las posiciones que ya
+-- existian cuando empezamos a mirar, cuyo `valid_from` es la fecha en que
+-- arranco el dataset y no la fecha en que nacieron.
+CREATE TABLE IF NOT EXISTS posiciones_vigencia (
+    posicion_sim    VARCHAR NOT NULL,
+    valid_from      DATE    NOT NULL,
+    valid_to        DATE,
+    desde_censurada BOOLEAN NOT NULL,
+    PRIMARY KEY (posicion_sim, valid_from)
+);
+
+-- Con que posiciones se corresponde una que se partio, se fusiono o se
+-- recodifico. Permite llevar un dato registrado bajo un codigo al universo de
+-- posiciones de otro momento, sin reescribir el dato original.
+--
+-- ARCA no publica tabla de correlacion, asi que **esto es inferido** y la
+-- columna `metodo` dice con que fuerza: `descripcion_identica` comparten los 8
+-- digitos del NCM y la descripcion caracter por caracter; `mismo_ncm8`
+-- comparten solo los digitos; `manual` se cargo a mano contra una norma.
+--
+-- `prefijo_comun` es cuantos caracteres comparten las dos descripciones desde
+-- el principio. Esta para que el umbral de confianza lo elija quien analiza y
+-- no yo: la division del 2026-12-01 partio "Squeezy/Squeeze/Squishy o
+-- similares" en "Squeezy Dumplings" y "Los demas", y los dos pares salen
+-- `mismo_ncm8` aunque el primero comparta 81 caracteres y el segundo cero.
+CREATE TABLE IF NOT EXISTS correspondencias (
+    posicion_vieja    VARCHAR NOT NULL,
+    posicion_nueva    VARCHAR NOT NULL,
+    fecha             DATE    NOT NULL,
+    metodo            VARCHAR NOT NULL,
+    tipo              VARCHAR,
+    prefijo_comun     INTEGER NOT NULL,
+    descripcion_vieja VARCHAR,
+    descripcion_nueva VARCHAR,
+    PRIMARY KEY (posicion_vieja, posicion_nueva, fecha)
+);
+
+-- Que contesto `/posiciones/historicos` para cada posicion, que no es lo mismo
+-- que cuantos eventos trajo. La API tiene dos formas de no decir nada y solo
+-- una es una respuesta:
+--
+--   `[]`            -> `sin_cambios`: dice que no hay historia registrada.
+--   cuerpo vacio    -> `no_medido`: no es una respuesta, es un fallo silencioso.
+--
+-- Tratarlas igual metia 102 posiciones en el panel como si no hubieran
+-- cambiado nunca entre 2021 y 2026, sin evidencia de eso: falsos controles.
+-- Que el cuerpo vacio es un fallo y no un dato esta medido: 11 posiciones que
+-- en el snapshot 2026-09-10 contestaron con historia real contestaron vacio en
+-- el 2026-12-01.
+CREATE TABLE IF NOT EXISTS historicos_cobertura (
+    fecha_snapshot DATE    NOT NULL,
+    posicion_sim   VARCHAR NOT NULL,
+    estado         VARCHAR NOT NULL,   -- con_historia | sin_cambios | no_medido
+    eventos        INTEGER NOT NULL,
+    PRIMARY KEY (fecha_snapshot, posicion_sim)
+);
+
 CREATE TABLE IF NOT EXISTS validaciones (
     fecha_snapshot DATE    NOT NULL,
     chequeo        VARCHAR NOT NULL,

@@ -1,0 +1,132 @@
+name: Rearmar tablas derivadas
+
+# Rearma todo lo que se calcula a partir de lo ya descargado, sin pedirle nada
+# a la API y sin reparsear el snapshot entero.
+#
+# Para que existe: cuando se agrega una tabla derivada o se corrige como se
+# calcula una, el dataset publicado se queda con el esquema viejo hasta que
+# corra un `vuce parse`, que son dos horas de CPU y necesita el crudo completo.
+# Estas tablas no lo necesitan: salen del warehouse o de los shards de un solo
+# endpoint.
+#
+# Corre en un runner y no en una maquina propia para no publicar el warehouse
+# por fuera del grupo de concurrencia: dos escritores del mismo asset de
+# release se pisan la ultima subida y uno de los dos pierde lo que hizo.
+
+on:
+  workflow_dispatch:
+    inputs:
+      fecha:
+        description: "Snapshot sobre el que trabajar. Vacio = el mas reciente del warehouse"
+        required: false
+
+concurrency:
+  group: vuce-snapshot
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  derivadas:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -e .
+
+      - name: Restaurar el warehouse
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p data
+          gh release download warehouse --pattern warehouse.duckdb --dir data --clobber
+          ls -la data/warehouse.duckdb
+
+      - name: Sobre que snapshot trabajar
+        id: resolver
+        env:
+          FECHA_PEDIDA: ${{ inputs.fecha }}
+        run: python .github/scripts/fecha_objetivo.py
+
+      # `historicos-cobertura` lee los shards de historicos, asi que el crudo
+      # tiene que estar. Las otras dos tablas salen solo del warehouse.
+      - name: Restaurar el crudo del snapshot
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p data/raw
+          gh release download "raw-${{ steps.resolver.outputs.fecha }}" \
+            --pattern "raw-${{ steps.resolver.outputs.fecha }}.tar.gz" --dir . --clobber
+          tar -xzf "raw-${{ steps.resolver.outputs.fecha }}.tar.gz" -C data/raw
+          find data/raw -name '._*' -delete
+
+      - name: Verificar el crudo restaurado
+        run: vuce verificar-crudo --date ${{ steps.resolver.outputs.fecha }}
+
+      - name: Contar filas antes
+        env:
+          FECHA: ${{ steps.resolver.outputs.fecha }}
+        run: python .github/scripts/verificar_warehouse.py
+
+      # No hace falta aplicar el esquema aparte: cada comando que escribe abre
+      # el warehouse con `connect()`, que corre el esquema completo con
+      # CREATE TABLE IF NOT EXISTS, y asi aparecen las tablas nuevas sobre un
+      # warehouse que ya tiene datos.
+      - name: Rearmar las tablas derivadas
+        env:
+          VUCE_CONTACT_EMAIL: ${{ vars.VUCE_CONTACT_EMAIL }}
+        run: |
+          FECHA="${{ steps.resolver.outputs.fecha }}"
+          vuce historicos-cobertura --date "$FECHA"
+          vuce vigencias
+          vuce correspondencias
+          vuce export --date "$FECHA"
+          vuce report --date "$FECHA"
+
+      - name: Verificar que ninguna tabla haya encogido
+        env:
+          FECHA: ${{ steps.resolver.outputs.fecha }}
+          DECIDIR: "si"
+        run: python .github/scripts/verificar_warehouse.py
+
+      - name: Que quedo en las tablas nuevas
+        run: |
+          python - <<'PY'
+          import duckdb
+          con = duckdb.connect("data/warehouse.duckdb", read_only=True)
+          for tabla in ("posiciones_vigencia", "correspondencias", "historicos_cobertura"):
+              n = con.execute(f"SELECT count(*) FROM {tabla}").fetchone()[0]
+              print(f"{tabla:<24}{n:>10,} filas")
+              if n == 0:
+                  print(f"::error::{tabla} quedo vacia")
+                  raise SystemExit(1)
+          print()
+          for fila in con.execute(
+              "SELECT estado, count(*) FROM historicos_cobertura GROUP BY 1 ORDER BY 2 DESC"
+          ).fetchall():
+              print(f"  {fila[0]:<18}{fila[1]:>8,}")
+          for fila in con.execute(
+              "SELECT metodo, tipo, count(*) FROM correspondencias GROUP BY 1, 2"
+          ).fetchall():
+              print(f"  {fila[0]}/{fila[1]}: {fila[2]}")
+          PY
+
+      - name: Publicar el warehouse
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload warehouse data/warehouse.duckdb --clobber
+
+      - name: Commitear reporte y exports
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f reports/ data/out/*.parquet
+          git diff --staged --quiet || {
+            git commit -m "Tablas derivadas ${{ steps.resolver.outputs.fecha }}"
+            git push
+          }

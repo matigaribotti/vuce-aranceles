@@ -12,7 +12,15 @@ from vuce.config import OUT_DIR
 
 log = logging.getLogger(__name__)
 
-TABLAS_COMPLETAS = ("vigencias", "nomenclador", "normativa")
+TABLAS_COMPLETAS = (
+    "vigencias",
+    "nomenclador",
+    "normativa",
+    "posiciones_vigencia",
+    "correspondencias",
+    "historicos_nomenclador",
+    "historicos_cobertura",
+)
 TABLAS_POR_SNAPSHOT = ("snapshots", "tributos", "preferencias", "intervenciones")
 
 

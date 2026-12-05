@@ -221,6 +221,7 @@ Workflows en `.github/workflows/`:
 | `normativa.yml` | Manual | Norma fundante, en tramos encadenados y acotable por tributo |
 | `descarga-chunk.yml` | — | Un tramo de descarga; lo llaman los dos de arriba, no se lanza solo |
 | `historicos.yml` | Manual | Pase completo de la serie retrospectiva |
+| `derivadas.yml` | Manual | Rearma las tablas calculadas sin pedir nada a la API ni reparsear |
 | `smoke.yml` | Manual | Verifica que la IP del runner no esté bloqueada |
 
 `backfill-normativa.yml` también se eliminó: hacía lo mismo que `normativa.yml`

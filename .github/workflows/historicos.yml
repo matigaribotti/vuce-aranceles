@@ -116,6 +116,18 @@ jobs:
           vuce snapshot --date ${{ inputs.fecha }} --only historicos \
             --max-minutes ${{ inputs.max_minutos }}
 
+      # Las posiciones que contestaron HTTP 200 con el cuerpo vacio no se
+      # midieron, y eso no es "no tienen historia": 11 posiciones que en el
+      # snapshot 2026-09-10 contestaron con historia contestaron vacio en el
+      # 2026-12-01. Se reintentan ahora, dentro del mismo pase, para que lo que
+      # se publique y se materialice ya las incluya. Son unas 113 requests.
+      - name: Reintentar las que no contestaron
+        continue-on-error: true
+        env:
+          VUCE_CONTACT_EMAIL: ${{ vars.VUCE_CONTACT_EMAIL }}
+          VUCE_MAX_RPS: ${{ inputs.max_rps }}
+        run: vuce historicos-pendientes --date ${{ inputs.fecha }} --reintentar
+
       # Se guarda lo descargado antes de rematerializar, no despues. Bajar no
       # destruye nada (solo appendea shards y filas de `fetch_log`), asi que
       # publicar aca es seguro y deja la corrida reanudable desde otro runner.
@@ -179,6 +191,7 @@ jobs:
       - name: Reconstruir vigencias y exportar
         run: |
           vuce vigencias
+          vuce correspondencias
           vuce export --date ${{ inputs.fecha }}
           vuce report --date ${{ inputs.fecha }}
 

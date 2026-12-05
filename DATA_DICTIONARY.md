@@ -292,6 +292,94 @@ posición, no por snapshot. Alimenta el arranque de `vigencias`.
 
 Cubre solo variables del nomenclador y, como se advirtió, con alícuotas base.
 
+**No es sólo un backfill.** Además del tramo anterior al primer snapshot propio
+—que sí se baja una vez—, trae eventos **entre** snapshots con su fecha exacta.
+El snapshot del 2026-12-01 trajo 646 eventos de 220 posiciones fechados entre el
+2026-09-22 y el 2026-12-01: cambios que por nuestra cuenta sólo sabríamos
+ubicados en una ventana de 82 días. Por eso el endpoint corre en cada snapshot y
+no una sola vez.
+
+---
+
+## Tabla `historicos_cobertura`
+
+Qué contestó `/posiciones/historicos` para cada posición, que **no es lo mismo**
+que cuántos eventos trajo. Una fila por `fecha_snapshot` × `posicion_sim`.
+
+La API tiene dos formas de no decir nada y sólo una es una respuesta:
+
+| `estado` | qué contestó | cómo leerlo |
+|---|---|---|
+| `con_historia` | una lista con eventos | hay historia, y está en `historicos_nomenclador` |
+| `sin_cambios` | `[]` | la API **afirma** que no hay historia registrada |
+| `no_medido` | HTTP 200 con el cuerpo vacío | **no se sabe**. No es una respuesta |
+
+Tratar `no_medido` como "no cambió" mete falsos controles en el panel. Que el
+cuerpo vacío sea un fallo y no un dato está medido: **11 posiciones que en el
+snapshot 2026-09-10 contestaron con historia real contestaron vacío en el
+2026-12-01**. Su historia la tenemos sólo porque el pase de septiembre alcanzó a
+capturarla.
+
+En el snapshot 2026-12-01: 32.920 `con_historia`, 4 `sin_cambios` y 113
+`no_medido`. El validador las reporta como aviso y
+`vuce historicos-pendientes --reintentar` las vuelve a pedir.
+
+---
+
+## Tabla `posiciones_vigencia`
+
+Desde y hasta cuándo existió cada posición. Sirve para reconstruir el universo
+de posiciones de un momento dado, que es lo que define la muestra de un
+análisis.
+
+| columna | qué es |
+|---|---|
+| `valid_from` | primer snapshot en que se observó |
+| `valid_to` | primer snapshot en que ya **no** estaba; `NULL` = vigente |
+| `desde_censurada` | `true` si `valid_from` es el primer snapshot del dataset y no un nacimiento |
+
+**La resolución es la de los snapshots, no la del cambio real.** Una posición
+que aparece entre el 10 de septiembre y el 1 de diciembre figura como vigente
+desde el 1 de diciembre; la fecha verdadera está en algún punto de esos 82 días
+y no se interpola.
+
+`desde_censurada` importa para cualquier cálculo de antigüedad: en el estado
+actual 33.036 de los 33.039 intervalos la tienen en `true`, porque ya existían
+cuando el dataset empezó a mirar.
+
+---
+
+## Tabla `correspondencias`
+
+Con qué posiciones se corresponde una que se partió, se fusionó o se recodificó.
+Permite llevar un dato registrado bajo un código al universo de posiciones de
+otro momento **sin reescribir el dato original**, que queda guardado bajo la
+posición que tenía en el momento del registro.
+
+**Esto es inferido, no declarado.** ARCA no publica tabla de correlación: su zip
+trae el nomenclador, las notas de capítulo y los sufijos, nada más. La columna
+`metodo` dice con qué fuerza:
+
+| `metodo` | qué comparten |
+|---|---|
+| `descripcion_identica` | los 8 dígitos del NCM y la descripción, carácter por carácter |
+| `mismo_ncm8` | los 8 dígitos del NCM, pero no la descripción |
+| `manual` | se cargó a mano contra una norma; no la produce el pipeline |
+
+`tipo` es `division`, `fusion`, `recodificacion` o `reorganizacion` según
+cuántas posiciones hay de cada lado dentro del mismo NCM8.
+
+`prefijo_comun` cuenta cuántos caracteres comparten las dos descripciones desde
+el principio, **para que el umbral de confianza lo elija quien analiza**. La
+división del 2026-12-01 partió `9503.00.80.100A`
+("Squeezy/Squeeze/Squishy o similares") en `9503.00.80.110D` ("Squeezy
+Dumplings") y `9503.00.80.190E` ("Los demás"): los dos pares son `mismo_ncm8`,
+pero uno comparte 81 caracteres y el otro cero.
+
+Una baja sin ninguna alta en su mismo NCM8 no genera fila, y eso también es
+información: `2306.90.90.000N` tiene su `valid_to` puesto y ningún sucesor
+visible.
+
 ---
 
 ## Tabla `fetch_log`
