@@ -23,13 +23,20 @@ name: Intervenciones (medidas no arancelarias)
 # avanzo. Si para por lo segundo, lo descargado quedo publicado y relanzar el
 # workflow retoma donde quedo sin volver a pedir una sola posicion.
 
+# Reemplaza a `snapshot-mensual.yml`, que corria cuatro tramos los dias 1 a 4
+# de cada mes y rehacia las tablas en cada uno: 2 h de CPU por tramo, tres de
+# ellas tiradas, y tres publicaciones de datos a medio hacer como estado
+# oficial. Ademas resolvia la fecha con `date -u +%F` y despues pedia el crudo
+# de ese dia: el semanal corre los domingos, el dia 1 casi nunca cae domingo, y
+# el job se caia al restaurar. Aca la fecha sale del warehouse.
 on:
+  schedule:
+    - cron: "0 7 1 * *"    # dia 1 de cada mes, 07:00 UTC
   workflow_dispatch:
     inputs:
       fecha:
-        description: "Snapshot al que pertenece la descarga (YYYY-MM-DD)"
-        required: true
-        default: "2026-12-01"
+        description: "Snapshot al que pertenece la descarga. Vacio = el mas reciente del warehouse"
+        required: false
       max_minutos:
         description: "Presupuesto de tiempo por tramo. Al agotarse corta limpio"
         required: false
@@ -51,43 +58,70 @@ permissions:
   contents: write
 
 jobs:
+  # En una corrida automatica no hay `inputs`, asi que la fecha se resuelve
+  # leyendo el warehouse. Es un job aparte porque un `uses:` no puede tomar el
+  # output de un step: solo de un `needs`.
+  fecha:
+    runs-on: ubuntu-latest
+    outputs:
+      fecha: ${{ steps.resolver.outputs.fecha }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install duckdb==1.5.5
+      - name: Restaurar el warehouse
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p data
+          gh release download warehouse --pattern warehouse.duckdb --dir data --clobber
+      - name: Sobre que snapshot trabajar
+        id: resolver
+        env:
+          FECHA_PEDIDA: ${{ inputs.fecha }}
+        run: python .github/scripts/fecha_objetivo.py
+
   tramo-1:
+    needs: fecha
     uses: ./.github/workflows/descarga-chunk.yml
     with:
-      fecha: ${{ inputs.fecha }}
+      fecha: ${{ needs.fecha.outputs.fecha }}
       max_minutos: ${{ inputs.max_minutos }}
       max_rps: ${{ inputs.max_rps }}
       tramo: "1 de 4"
       endpoint: intervenciones
 
   tramo-2:
-    needs: tramo-1
+    needs: [fecha, tramo-1]
     if: needs.tramo-1.outputs.seguir == 'si'
     uses: ./.github/workflows/descarga-chunk.yml
     with:
-      fecha: ${{ inputs.fecha }}
+      fecha: ${{ needs.fecha.outputs.fecha }}
       max_minutos: ${{ inputs.max_minutos }}
       max_rps: ${{ inputs.max_rps }}
       tramo: "2 de 4"
       endpoint: intervenciones
 
   tramo-3:
-    needs: tramo-2
+    needs: [fecha, tramo-2]
     if: needs.tramo-2.outputs.seguir == 'si'
     uses: ./.github/workflows/descarga-chunk.yml
     with:
-      fecha: ${{ inputs.fecha }}
+      fecha: ${{ needs.fecha.outputs.fecha }}
       max_minutos: ${{ inputs.max_minutos }}
       max_rps: ${{ inputs.max_rps }}
       tramo: "3 de 4"
       endpoint: intervenciones
 
   tramo-4:
-    needs: tramo-3
+    needs: [fecha, tramo-3]
     if: needs.tramo-3.outputs.seguir == 'si'
     uses: ./.github/workflows/descarga-chunk.yml
     with:
-      fecha: ${{ inputs.fecha }}
+      fecha: ${{ needs.fecha.outputs.fecha }}
       max_minutos: ${{ inputs.max_minutos }}
       max_rps: ${{ inputs.max_rps }}
       tramo: "4 de 4"
@@ -110,7 +144,7 @@ jobs:
   # pendientes eran un error de conteo. Contra 'si' no hay casualidad: null
   # castea a 0, 'si' a NaN, y nada iguala a NaN.
   materializar:
-    needs: [tramo-1, tramo-2, tramo-3, tramo-4]
+    needs: [fecha, tramo-1, tramo-2, tramo-3, tramo-4]
     if: >
       always() && (
         needs.tramo-1.outputs.completo == 'si' ||
@@ -141,18 +175,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p data/raw
-          gh release download "raw-${{ inputs.fecha }}" \
-            --pattern "raw-${{ inputs.fecha }}.tar.gz" --dir . --clobber
-          tar -xzf "raw-${{ inputs.fecha }}.tar.gz" -C data/raw
+          gh release download "raw-${{ needs.fecha.outputs.fecha }}" \
+            --pattern "raw-${{ needs.fecha.outputs.fecha }}.tar.gz" --dir . --clobber
+          tar -xzf "raw-${{ needs.fecha.outputs.fecha }}.tar.gz" -C data/raw
           find data/raw -name '._*' -delete
-          du -sh "data/raw/${{ inputs.fecha }}"
+          du -sh "data/raw/${{ needs.fecha.outputs.fecha }}"
 
       - name: Verificar el crudo restaurado
-        run: vuce verificar-crudo --date ${{ inputs.fecha }}
+        run: vuce verificar-crudo --date ${{ needs.fecha.outputs.fecha }}
 
       - name: Contar filas antes de rematerializar
         env:
-          FECHA: ${{ inputs.fecha }}
+          FECHA: ${{ needs.fecha.outputs.fecha }}
         run: python .github/scripts/verificar_warehouse.py
 
       # El mail de contacto va aun en un job que no consulta la API. `vuce
@@ -162,13 +196,13 @@ jobs:
       - name: Rematerializar las tablas del snapshot
         env:
           VUCE_CONTACT_EMAIL: ${{ vars.VUCE_CONTACT_EMAIL }}
-        run: vuce parse --date ${{ inputs.fecha }}
+        run: vuce parse --date ${{ needs.fecha.outputs.fecha }}
 
       # Red antes de publicar: si la rematerializacion dejo alguna tabla con
       # menos filas de las que tenia, algo salio mal y no se sube nada.
       - name: Verificar que ninguna tabla haya encogido
         env:
-          FECHA: ${{ inputs.fecha }}
+          FECHA: ${{ needs.fecha.outputs.fecha }}
           DECIDIR: "si"
         run: python .github/scripts/verificar_warehouse.py
 
@@ -180,8 +214,8 @@ jobs:
       - name: Reconstruir vigencias y exportar
         run: |
           vuce vigencias
-          vuce export --date ${{ inputs.fecha }}
-          vuce report --date ${{ inputs.fecha }}
+          vuce export --date ${{ needs.fecha.outputs.fecha }}
+          vuce report --date ${{ needs.fecha.outputs.fecha }}
 
       - name: Publicar el warehouse con vigencias
         env:
@@ -194,6 +228,6 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -f reports/ data/out/*.parquet
           git diff --staged --quiet || {
-            git commit -m "Intervenciones ${{ inputs.fecha }}: reporte y exports"
+            git commit -m "Intervenciones ${{ needs.fecha.outputs.fecha }}: reporte y exports"
             git push
           }

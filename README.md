@@ -217,16 +217,28 @@ Workflows en `.github/workflows/`:
 | Workflow | Cuándo | Qué hace |
 |---|---|---|
 | `snapshot-semanal.yml` | Domingos 07:00 UTC (cron desactivado) | Árbol, tributaciones, preferencias, normativa (deltas), vigencias, reporte |
-| `snapshot-mensual.yml` | Día 1 de cada mes (cron desactivado) | Solo intervenciones |
-| `intervenciones.yml` | Manual | Pase completo de intervenciones en tramos encadenados, y la materialización al cerrar |
-| `intervenciones-chunk.yml` | — | Un tramo de descarga; lo llama `intervenciones.yml`, no se lanza solo |
+| `intervenciones.yml` | Día 1 de cada mes, y manual | Pase completo de intervenciones en tramos encadenados, y la materialización al cerrar |
+| `normativa.yml` | Manual | Norma fundante, en tramos encadenados y acotable por tributo |
+| `descarga-chunk.yml` | — | Un tramo de descarga; lo llaman los dos de arriba, no se lanza solo |
 | `historicos.yml` | Manual | Pase completo de la serie retrospectiva |
-| `backfill-normativa.yml` | Manual | Backfill completo de la norma fundante |
 | `smoke.yml` | Manual | Verifica que la IP del runner no esté bloqueada |
+
+`backfill-normativa.yml` también se eliminó: hacía lo mismo que `normativa.yml`
+pero en un solo job sin tramos, sin poder acotar por tributo y **sin grupo de
+concurrencia**, así que lanzarlo mientras corría cualquier otro workflow habría
+hecho que los dos se pisaran la última publicación del warehouse.
 
 Están separados a propósito. Las intervenciones son el 76% del volumen y más de
 la mitad del tiempo; juntarlas con el resto pondría el job muy por encima del
 **límite de 6 horas** de los runners de GitHub.
+
+`intervenciones.yml` reemplazó a `snapshot-mensual.yml`, que corría cuatro
+tramos los días 1 a 4 de cada mes y **rehacía las tablas en cada tramo**: 2 h de
+CPU cada vez, tres de ellas tiradas, y tres publicaciones de datos a medio hacer
+como estado oficial del dataset. Resolvía además la fecha con `date -u +%F` y
+después pedía el crudo de ese día; como el semanal corre los domingos y el día 1
+casi nunca cae domingo, en una corrida automática se caía al restaurar. Ahora la
+fecha sale del warehouse: el snapshot más reciente que existe.
 
 Tampoco se shardean en paralelo: 8 shards × 5 requests simultáneas serían 40
 contra un sitio público de gobierno. Los tramos de `intervenciones.yml` corren
