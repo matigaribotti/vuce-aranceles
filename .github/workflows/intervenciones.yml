@@ -1,0 +1,179 @@
+name: Intervenciones (medidas no arancelarias)
+
+# Completa `/comex/intervenciones/posicion`, que dice que organismos tienen que
+# autorizar cada posicion y en que regimen: licencias, SENASA, ANMAT, INAL,
+# prohibiciones. Es la pata no arancelaria del dataset.
+#
+# Corre desde un runner de GitHub y no desde una IP residencial a proposito.
+# Este endpoint y el de historicos son los dos que se degradan bajo uso
+# sostenido, y son los dos que nos ganaron un 403 del WAF desde casa. El pase
+# de historicos del 2026-12-03 probo que desde un runner el mismo nivel de
+# error no dispara nada (LIMITES_API.md seccion -1).
+#
+# Por que en tramos: 33.039 posiciones x 2 operaciones son 66.078 requests, y
+# el ratio de reintentos medido de este endpoint es 3,80, o sea ~251.000
+# intentos. Al techo real del runner (6,94 intentos/s con max_rps=8) son ~10
+# horas, y un job de Actions se corta a las 6. La descarga se parte en tramos
+# encadenados: cada uno publica lo suyo y el siguiente arranca de ahi.
+#
+# El encadenado para solo cuando no queda nada pendiente o cuando un tramo no
+# avanzo. Si para por lo segundo, lo descargado quedo publicado y relanzar el
+# workflow retoma donde quedo sin volver a pedir una sola posicion.
+
+on:
+  workflow_dispatch:
+    inputs:
+      fecha:
+        description: "Snapshot al que pertenece la descarga (YYYY-MM-DD)"
+        required: true
+        default: "2026-12-01"
+      max_minutos:
+        description: "Presupuesto de tiempo por tramo. Al agotarse corta limpio"
+        required: false
+        default: "300"
+      max_rps:
+        description: "Techo de requests por segundo"
+        required: false
+        default: "8"
+
+# Un solo escritor del warehouse a la vez. Los tramos publican el mismo asset
+# de release, asi que dos corridas en paralelo se pisarian la ultima subida y
+# una de las dos perderia lo que bajo. El grupo se sostiene durante toda la
+# cadena, que puede ser casi un dia: es el precio correcto.
+concurrency:
+  group: vuce-snapshot
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  tramo-1:
+    uses: ./.github/workflows/intervenciones-chunk.yml
+    with:
+      fecha: ${{ inputs.fecha }}
+      max_minutos: ${{ inputs.max_minutos }}
+      max_rps: ${{ inputs.max_rps }}
+      tramo: "1 de 4"
+
+  tramo-2:
+    needs: tramo-1
+    if: needs.tramo-1.outputs.seguir == 'si'
+    uses: ./.github/workflows/intervenciones-chunk.yml
+    with:
+      fecha: ${{ inputs.fecha }}
+      max_minutos: ${{ inputs.max_minutos }}
+      max_rps: ${{ inputs.max_rps }}
+      tramo: "2 de 4"
+
+  tramo-3:
+    needs: tramo-2
+    if: needs.tramo-2.outputs.seguir == 'si'
+    uses: ./.github/workflows/intervenciones-chunk.yml
+    with:
+      fecha: ${{ inputs.fecha }}
+      max_minutos: ${{ inputs.max_minutos }}
+      max_rps: ${{ inputs.max_rps }}
+      tramo: "3 de 4"
+
+  tramo-4:
+    needs: tramo-3
+    if: needs.tramo-3.outputs.seguir == 'si'
+    uses: ./.github/workflows/intervenciones-chunk.yml
+    with:
+      fecha: ${{ inputs.fecha }}
+      max_minutos: ${{ inputs.max_minutos }}
+      max_rps: ${{ inputs.max_rps }}
+      tramo: "4 de 4"
+
+  # Solo si la descarga quedo completa. `vuce parse` borra las filas del
+  # snapshot y las reinserta desde el crudo, tarda hora y media de CPU y no se
+  # puede retomar a medias: materializar un pase incompleto seria trabajo que
+  # habria que tirar al completarlo. Mientras no corra, el crudo y el
+  # `fetch_log` ya estan publicados y no se pierde nada.
+  #
+  # La condicion mira el output de los cuatro tramos porque no se sabe cual fue
+  # el ultimo en correr: un tramo que no corrio devuelve cadena vacia, asi que
+  # alcanza con que alguno haya cerrado con cero pendientes.
+  materializar:
+    needs: [tramo-1, tramo-2, tramo-3, tramo-4]
+    if: >
+      always() && (
+        needs.tramo-1.outputs.faltan == '0' ||
+        needs.tramo-2.outputs.faltan == '0' ||
+        needs.tramo-3.outputs.faltan == '0' ||
+        needs.tramo-4.outputs.faltan == '0'
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -e .
+
+      - name: Restaurar el warehouse
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p data
+          gh release download warehouse --pattern warehouse.duckdb --dir data --clobber
+          ls -la data/warehouse.duckdb
+
+      - name: Restaurar el crudo completo del snapshot
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p data/raw
+          gh release download "raw-${{ inputs.fecha }}" \
+            --pattern "raw-${{ inputs.fecha }}.tar.gz" --dir . --clobber
+          tar -xzf "raw-${{ inputs.fecha }}.tar.gz" -C data/raw
+          find data/raw -name '._*' -delete
+          du -sh "data/raw/${{ inputs.fecha }}"
+
+      - name: Verificar el crudo restaurado
+        run: vuce verificar-crudo --date ${{ inputs.fecha }}
+
+      - name: Contar filas antes de rematerializar
+        env:
+          FECHA: ${{ inputs.fecha }}
+        run: python .github/scripts/verificar_warehouse.py
+
+      - name: Rematerializar las tablas del snapshot
+        run: vuce parse --date ${{ inputs.fecha }}
+
+      # Red antes de publicar: si la rematerializacion dejo alguna tabla con
+      # menos filas de las que tenia, algo salio mal y no se sube nada.
+      - name: Verificar que ninguna tabla haya encogido
+        env:
+          FECHA: ${{ inputs.fecha }}
+          DECIDIR: "si"
+        run: python .github/scripts/verificar_warehouse.py
+
+      - name: Publicar el warehouse rematerializado
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload warehouse data/warehouse.duckdb --clobber
+
+      - name: Reconstruir vigencias y exportar
+        run: |
+          vuce vigencias
+          vuce export --date ${{ inputs.fecha }}
+          vuce report --date ${{ inputs.fecha }}
+
+      - name: Publicar el warehouse con vigencias
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload warehouse data/warehouse.duckdb --clobber
+
+      - name: Commitear reporte y exports
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f reports/ data/out/*.parquet
+          git diff --staged --quiet || {
+            git commit -m "Intervenciones ${{ inputs.fecha }}: reporte y exports"
+            git push
+          }

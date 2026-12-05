@@ -1,0 +1,145 @@
+name: Intervenciones (un tramo)
+
+# Un tramo de descarga de `/comex/intervenciones/posicion`, reutilizable.
+#
+# No es para lanzar a mano: lo llama `intervenciones.yml` varias veces en
+# cadena. El pase completo son 66.078 requests con ratio de reintentos ~3,80,
+# o sea ~251.000 intentos, y al techo real medido en el runner (6,94
+# intentos/s con max_rps=8) son ~10 horas. Un job de Actions se corta a las 6,
+# asi que la descarga se parte en tramos y cada tramo publica lo suyo.
+#
+# El tramo decide si tiene sentido seguir y lo deja en el output `seguir`:
+# solo si quedan requests pendientes Y este tramo avanzo. Si no avanzo nada,
+# encadenar otro tramo seria repetir el mismo fracaso contra el mismo endpoint.
+
+on:
+  workflow_call:
+    inputs:
+      fecha:
+        required: true
+        type: string
+      max_minutos:
+        required: true
+        type: string
+      max_rps:
+        required: true
+        type: string
+      tramo:
+        required: true
+        type: string
+    outputs:
+      faltan:
+        description: "Requests de intervenciones que siguen pendientes"
+        value: ${{ jobs.tramo.outputs.faltan }}
+      seguir:
+        description: "si | no: si conviene encadenar otro tramo"
+        value: ${{ jobs.tramo.outputs.seguir }}
+
+permissions:
+  contents: write
+
+jobs:
+  tramo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    outputs:
+      faltan: ${{ steps.pendiente.outputs.faltan }}
+      seguir: ${{ steps.pendiente.outputs.seguir }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -e .
+
+      - name: Verificar que la IP del runner no este bloqueada
+        env:
+          VUCE_CONTACT_EMAIL: ${{ vars.VUCE_CONTACT_EMAIL }}
+        run: vuce smoke
+
+      # Las dos restauraciones son obligatorias. Si el warehouse no esta y el
+      # job arranca de cero, al final subiria un warehouse vacio como estado
+      # oficial y los snapshots ya materializados quedarian fuera del circuito.
+      - name: Restaurar el warehouse
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p data
+          gh release download warehouse --pattern warehouse.duckdb --dir data --clobber
+          ls -la data/warehouse.duckdb
+
+      # El crudo del snapshot trae el zip de ARCA, y de ahi sale el universo de
+      # posiciones. Sin el, `vuce snapshot` volveria a pedirlo a ARCA y el
+      # universo podria no ser el mismo que el del snapshot que estamos
+      # completando: ARCA regenera el archivo todos los dias.
+      - name: Restaurar el crudo completo del snapshot
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p data/raw
+          gh release download "raw-${{ inputs.fecha }}" \
+            --pattern "raw-${{ inputs.fecha }}.tar.gz" --dir . --clobber
+          tar -xzf "raw-${{ inputs.fecha }}.tar.gz" -C data/raw
+          # Un tar armado en macOS sobre archivos con atributos extendidos
+          # arrastra companeros AppleDouble `._*`. macOS los absorbe al
+          # desempaquetar, GNU tar los escribe como archivos comunes, y
+          # `._01.ndjson.gz` entra en el glob de shards y no es gzip.
+          find data/raw -name '._*' -delete
+          du -sh "data/raw/${{ inputs.fecha }}"
+
+      # Leer el crudo ahora y no al rematerializar. Un crudo roto descubierto
+      # despues de la descarga tira a la basura las horas que llevo bajarla:
+      # fue exactamente lo que paso en la corrida 46969702167.
+      - name: Verificar el crudo restaurado
+        id: crudo
+        run: vuce verificar-crudo --date ${{ inputs.fecha }}
+
+      - name: Cuanto falta antes de arrancar
+        env:
+          FECHA: ${{ inputs.fecha }}
+          TRAMO: ${{ inputs.tramo }}
+        run: python .github/scripts/pendiente_intervenciones.py
+
+      # `continue-on-error` a proposito. `vuce snapshot` devuelve 1 si alguna
+      # request quedo con los reintentos agotados, y en este endpoint eso es
+      # esperable: devuelve 500 intermitentes bajo uso sostenido. Un tramo con
+      # requests agotadas no es un tramo roto, es un tramo incompleto, y lo que
+      # decide si seguir es el conteo de pendientes, no este codigo de salida.
+      - name: Descargar intervenciones
+        id: descarga
+        continue-on-error: true
+        env:
+          VUCE_CONTACT_EMAIL: ${{ vars.VUCE_CONTACT_EMAIL }}
+          VUCE_MAX_RPS: ${{ inputs.max_rps }}
+        run: |
+          vuce snapshot --date ${{ inputs.fecha }} --only intervenciones \
+            --max-minutes ${{ inputs.max_minutos }}
+
+      # Se guarda lo descargado antes de cualquier otra cosa. Bajar no destruye
+      # nada (solo appendea shards y filas de `fetch_log`), asi que publicar
+      # aca es seguro y deja el tramo siguiente arrancando desde este punto.
+      # Corre aun si la descarga se cayo: si el WAF devuelve un 403 a mitad de
+      # camino, lo que entro hasta ese momento igual queda guardado.
+      # La condicion es que el crudo restaurado estuviera sano: si no lo
+      # estaba, lo que hay en disco no debe sobrescribir el asset bueno.
+      - name: Guardar lo descargado
+        if: always() && steps.crudo.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tar -czf "raw-${{ inputs.fecha }}.tar.gz" -C data/raw "${{ inputs.fecha }}"
+          gh release upload "raw-${{ inputs.fecha }}" \
+            "raw-${{ inputs.fecha }}.tar.gz" --clobber
+          gh release upload warehouse data/warehouse.duckdb --clobber
+
+      # Se calcula despues de publicar, para que el numero que encadena el
+      # tramo siguiente describa un estado que ya esta guardado.
+      - name: Cuanto falta y si conviene seguir
+        id: pendiente
+        if: always() && steps.crudo.outcome == 'success'
+        env:
+          FECHA: ${{ inputs.fecha }}
+          TRAMO: ${{ inputs.tramo }}
+          DECIDIR: "si"
+        run: python .github/scripts/pendiente_intervenciones.py

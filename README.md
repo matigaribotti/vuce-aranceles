@@ -130,10 +130,13 @@ estimación, no una medición.
 
 Comprimido, el snapshot semanal ocupa ~45 MB y el mensual ~130 MB.
 
-> **Las intervenciones tienen un techo medido de 1,9 req/s** que no depende de
-> la concurrencia: el endpoint se cae cada ~200 requests y se recupera solo.
-> Un pase completo son ~9 h 40 m y no entra en un job de GitHub Actions, por eso
-> el workflow mensual corre en cuatro tramos. Ver [LIMITES_API.md](LIMITES_API.md).
+> **El techo de 1,9 req/s de las intervenciones quedó desactualizado.** Se midió
+> desde una conexión residencial y con el circuit breaker viejo. Desde un runner
+> de GitHub, `historicos` sostuvo 6,9 intentos/s con el techo puesto en 8, y las
+> intervenciones piden 3,80 intentos por request: un pase completo son ~251.000
+> intentos y **~10 horas**, que tampoco entran en un job de 6, así que
+> `intervenciones.yml` corre en tramos encadenados. Ver
+> [LIMITES_API.md](LIMITES_API.md) sección −1.
 
 > El backfill de normativa resultó bastante más barato de lo estimado en
 > RECON.md (donde se proyectaron ~7 h): las respuestas de `obtenerCluster` son
@@ -209,21 +212,27 @@ se puede appendear sin reescribir, que es lo que hace la corrida reanudable.
 
 ## Automatización
 
-Tres workflows en `.github/workflows/`:
+Workflows en `.github/workflows/`:
 
 | Workflow | Cuándo | Qué hace |
 |---|---|---|
-| `snapshot-semanal.yml` | Domingos 07:00 UTC | Árbol, tributaciones, preferencias, normativa (deltas), vigencias, reporte |
-| `snapshot-mensual.yml` | Día 1 de cada mes | Solo intervenciones |
+| `snapshot-semanal.yml` | Domingos 07:00 UTC (cron desactivado) | Árbol, tributaciones, preferencias, normativa (deltas), vigencias, reporte |
+| `snapshot-mensual.yml` | Día 1 de cada mes (cron desactivado) | Solo intervenciones |
+| `intervenciones.yml` | Manual | Pase completo de intervenciones en tramos encadenados, y la materialización al cerrar |
+| `intervenciones-chunk.yml` | — | Un tramo de descarga; lo llama `intervenciones.yml`, no se lanza solo |
+| `historicos.yml` | Manual | Pase completo de la serie retrospectiva |
 | `backfill-normativa.yml` | Manual | Backfill completo de la norma fundante |
+| `smoke.yml` | Manual | Verifica que la IP del runner no esté bloqueada |
 
-Están separados a propósito. Las intervenciones son el 76% del volumen y el
-55% del tiempo; juntarlas con el resto pondría el job cerca del **límite de 6
-horas** de los runners de GitHub.
+Están separados a propósito. Las intervenciones son el 76% del volumen y más de
+la mitad del tiempo; juntarlas con el resto pondría el job muy por encima del
+**límite de 6 horas** de los runners de GitHub.
 
 Tampoco se shardean en paralelo: 8 shards × 5 requests simultáneas serían 40
-contra un sitio público de gobierno. Un solo job a concurrencia 5, que entra
-holgado en el límite de tiempo.
+contra un sitio público de gobierno. Los tramos de `intervenciones.yml` corren
+**en serie**, encadenados con `needs`, y cada uno publica el crudo y el
+warehouse antes de ceder el turno al siguiente. En paralelo se pisarían el
+mismo asset de release y uno de los dos perdería lo que bajó.
 
 El workflow semanal corre primero un job `smoke` que falla rápido si la API no
 responde desde el runner, para no descubrirlo a las dos horas de corrida.
@@ -236,17 +245,26 @@ de cada request.
 
 ### Bloqueo por IP
 
-**El sitio bloquea por volumen acumulado.** Tras ~105.000 requests en ~1 h 30 m
-devuelve HTTP 403 del WAF (openresty) en todos los endpoints, incluido
-`/auth/generate`, y sin ningún HTTP 429 previo que avise.
+**El sitio bloquea con un 403 del WAF (openresty) en todos los endpoints**,
+incluido `/auth/generate`, y sin ningún HTTP 429 previo que avise. El bloqueo es
+**por IP**: con la conexión de casa bloqueada, un runner de GitHub obtuvo token
+y HTTP 200 al mismo tiempo.
+
+**Qué lo dispara no se sabe.** Se probaron y se descartaron dos explicaciones
+—el volumen acumulado y la tasa de reintentos—; el detalle de las mediciones
+que las refutan está en [LIMITES_API.md](LIMITES_API.md) sección −1. La regla
+operativa no depende del mecanismo: `historicos` e `intervenciones` se corren
+siempre desde un runner de GitHub, nunca desde una conexión propia.
 
 El pipeline aborta la corrida ante el primer 403 en vez de seguir gastando
 requests, y esas requests **no** se marcan como fallo definitivo, así que la
 reejecución las retoma. El `vuce smoke` de cada workflow verifica que la IP
 esté habilitada antes de empezar.
 
-Sugerencia operativa: no más de ~40.000 requests por día desde una misma IP, y
-separar las fases largas por días. Los detalles y el procedimiento de
+Sugerencia operativa **para una conexión propia**, que es donde se midieron los
+dos bloqueos: no más de ~40.000 requests por día y separar las fases largas por
+días. Es una cota conservadora, no un umbral medido. Desde un runner, un pase de
+64.297 intentos en 3 h 13 no disparó nada. Los detalles y el procedimiento de
 recuperación están en [LIMITES_API.md](LIMITES_API.md).
 
 Si igual quisieras correrlo local en Windows, es el mismo comando (`vuce run`)

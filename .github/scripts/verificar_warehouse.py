@@ -1,0 +1,97 @@
+"""Red antes de publicar: ninguna tabla puede salir del parseo con menos filas.
+
+Se corre dos veces con el mismo codigo, igual que el conteo de pendientes:
+antes de `vuce parse` guarda los conteos en un archivo y despues los compara.
+La variable `DECIDIR` elige el modo.
+
+Compara contra el estado previo y no contra minimos escritos a mano a
+proposito. `vuce parse` borra las filas del snapshot y las reinserta desde el
+crudo, asi que un crudo incompleto o mal leido se nota como una tabla que
+encogio, y eso no necesita saber de antemano cuantas filas "corresponden". Los
+minimos fijos, ademas, hay que recordar actualizarlos cuando el universo
+cambia, y el dia que no se actualizan dejan de proteger.
+
+Crecer esta permitido: es lo que hace un endpoint nuevo que se suma al
+snapshot, como intervenciones.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+
+import duckdb
+
+# Tablas con una fila por posicion y snapshot: se cuentan para la fecha.
+POR_SNAPSHOT = ("snapshots", "tributos", "nomenclador", "preferencias", "intervenciones")
+
+# Tablas que no se particionan por snapshot: se cuentan enteras.
+GLOBALES = ("historicos_nomenclador", "vigencias")
+
+ANTES = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "conteos_antes.json"
+
+
+def _conteos(fecha: str) -> dict[str, int]:
+    connection = duckdb.connect("data/warehouse.duckdb", read_only=True)
+    try:
+        conteos = {
+            tabla: connection.execute(
+                f"SELECT count(*) FROM {tabla} WHERE fecha_snapshot = ?", [fecha]
+            ).fetchone()[0]
+            for tabla in POR_SNAPSHOT
+        }
+        conteos.update(
+            {
+                tabla: connection.execute(f"SELECT count(*) FROM {tabla}").fetchone()[0]
+                for tabla in GLOBALES
+            }
+        )
+    finally:
+        connection.close()
+    return conteos
+
+
+def main() -> None:
+    fecha = os.environ["FECHA"]
+    conteos = _conteos(fecha)
+
+    if os.environ.get("DECIDIR") != "si":
+        print(f"Conteos antes de rematerializar ({fecha}):")
+        for tabla, n in conteos.items():
+            print(f"  {tabla:<24}{n:>12,}")
+        ANTES.write_text(json.dumps(conteos), encoding="utf-8")
+        return
+
+    previos: dict[str, int] = (
+        json.loads(ANTES.read_text(encoding="utf-8")) if ANTES.exists() else {}
+    )
+    problemas: list[str] = []
+    print(f"Conteos despues de rematerializar ({fecha}):")
+    for tabla, n in conteos.items():
+        previo = previos.get(tabla)
+        if previo is None:
+            marca = ""
+        elif n == previo:
+            marca = "  ="
+        else:
+            marca = f"  {n - previo:+,}"
+        print(f"  {tabla:<24}{n:>12,}{marca}")
+        if previo is not None and n < previo:
+            problemas.append(f"{tabla} paso de {previo:,} a {n:,} filas")
+
+    if not previos:
+        print(
+            "::warning::No hay conteos previos para comparar; "
+            "solo se verifica que ninguna tabla haya quedado vacia"
+        )
+        problemas.extend(f"{t} quedo vacia" for t, n in conteos.items() if n == 0)
+
+    if problemas:
+        print("::error::" + "; ".join(problemas))
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
