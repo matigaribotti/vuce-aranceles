@@ -3,10 +3,9 @@ name: Intervenciones (un tramo)
 # Un tramo de descarga de `/comex/intervenciones/posicion`, reutilizable.
 #
 # No es para lanzar a mano: lo llama `intervenciones.yml` varias veces en
-# cadena. El pase completo son 66.078 requests con ratio de reintentos ~3,80,
-# o sea ~251.000 intentos, y al techo real medido en el runner (6,94
-# intentos/s con max_rps=8) son ~10 horas. Un job de Actions se corta a las 6,
-# asi que la descarga se parte en tramos y cada tramo publica lo suyo.
+# cadena. El pase completo medido el 2026-12-05 son 66.074 requests a 2,2-2,4
+# req/s, o sea 8 h 16 m de descarga, y un job de Actions se corta a las 6. La
+# descarga se parte en tramos y cada tramo publica lo suyo.
 #
 # El tramo decide si tiene sentido seguir y lo deja en el output `seguir`:
 # solo si quedan requests pendientes Y este tramo avanzo. Si no avanzo nada,
@@ -34,6 +33,9 @@ on:
       seguir:
         description: "si | no: si conviene encadenar otro tramo"
         value: ${{ jobs.tramo.outputs.seguir }}
+      completo:
+        description: "si | no: si ya no queda ninguna request pendiente"
+        value: ${{ jobs.tramo.outputs.completo }}
 
 permissions:
   contents: write
@@ -45,6 +47,7 @@ jobs:
     outputs:
       faltan: ${{ steps.pendiente.outputs.faltan }}
       seguir: ${{ steps.pendiente.outputs.seguir }}
+      completo: ${{ steps.pendiente.outputs.completo }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

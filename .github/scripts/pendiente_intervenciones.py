@@ -26,8 +26,16 @@ ANTES = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "intervenciones_antes.txt"
 def _pendiente(fecha: str) -> tuple[int, int, int]:
     connection = duckdb.connect("data/warehouse.duckdb", read_only=True)
     try:
+        # Las filas `baja` quedan fuera: son posiciones que estaban en el
+        # snapshot anterior y ya no estan en el universo de este, asi que no se
+        # piden y nunca van a aparecer en `fetch_log`. Contarlas dejaba 4
+        # requests "pendientes" eternas en el snapshot 2026-12-01 (dos
+        # posiciones por dos operaciones) y la cadena cerraba con un aviso que
+        # no correspondia.
         posiciones = connection.execute(
-            "SELECT count(*) FROM nomenclador WHERE fecha_snapshot = ?", [fecha]
+            "SELECT count(*) FROM nomenclador "
+            "WHERE fecha_snapshot = ? AND evento <> 'baja'",
+            [fecha],
         ).fetchone()[0]
         listas = connection.execute(
             "SELECT count(*) FROM fetch_log WHERE snapshot_date = ? "
@@ -63,12 +71,13 @@ def main() -> None:
     previo = int(ANTES.read_text(encoding="utf-8")) if ANTES.exists() else faltan
     avance = previo - faltan
     seguir = "si" if faltan > 0 and avance > 0 else "no"
+    completo = "si" if faltan == 0 else "no"
 
     print(f"Tramo {tramo}, al cerrar:")
     print(f"  descargadas en este tramo: {avance:,}")
     print(f"  faltan                   : {faltan:,} de {total:,}")
     print(f"  encadenar otro tramo     : {seguir}")
-    if faltan == 0:
+    if completo == "si":
         print("::notice::Intervenciones completo. Sigue la materializacion.")
     elif seguir == "no":
         print(
@@ -78,6 +87,13 @@ def main() -> None:
 
     _salida("faltan", str(faltan))
     _salida("seguir", seguir)
+    # `completo` existe para que la materializacion no se decida comparando un
+    # numero. Un job salteado deja sus outputs en null, y en las expresiones de
+    # Actions `null == '0'` es verdadero: null se castea a 0 y la cadena '0'
+    # tambien. En la corrida 47477010060 eso abrio la puerta de la
+    # materializacion desde el tramo 4, que ni siquiera corrio. Contra 'si' no
+    # pasa: null castea a 0 y 'si' a NaN, y nada iguala a NaN.
+    _salida("completo", completo)
 
 
 if __name__ == "__main__":

@@ -10,11 +10,14 @@ name: Intervenciones (medidas no arancelarias)
 # de historicos del 2026-12-03 probo que desde un runner el mismo nivel de
 # error no dispara nada (LIMITES_API.md seccion -1).
 #
-# Por que en tramos: 33.039 posiciones x 2 operaciones son 66.078 requests, y
-# el ratio de reintentos medido de este endpoint es 3,80, o sea ~251.000
-# intentos. Al techo real del runner (6,94 intentos/s con max_rps=8) son ~10
-# horas, y un job de Actions se corta a las 6. La descarga se parte en tramos
-# encadenados: cada uno publica lo suyo y el siguiente arranca de ahi.
+# Por que en tramos: 33.037 posiciones x 2 operaciones son 66.074 requests, y
+# el pase completo del 2026-12-05 tardo 8 h 16 m a 2,2-2,4 req/s, con 166.854
+# intentos (ratio 2,53) y cero requests perdidas. Un job de Actions se corta a
+# las 6 horas, asi que la descarga se parte en tramos encadenados: cada uno
+# publica lo suyo y el siguiente arranca de ahi. Hicieron falta dos.
+#
+# El techo no es el ritmo al que se puede pedir sino cuanto tarda cada
+# respuesta: con max_rps en 8 nunca se acerco, y subirlo no va a acelerarlo.
 #
 # El encadenado para solo cuando no queda nada pendiente o cuando un tramo no
 # avanzo. Si para por lo segundo, lo descargado quedo publicado y relanzar el
@@ -92,17 +95,24 @@ jobs:
   # habria que tirar al completarlo. Mientras no corra, el crudo y el
   # `fetch_log` ya estan publicados y no se pierde nada.
   #
-  # La condicion mira el output de los cuatro tramos porque no se sabe cual fue
-  # el ultimo en correr: un tramo que no corrio devuelve cadena vacia, asi que
-  # alcanza con que alguno haya cerrado con cero pendientes.
+  # La condicion mira los cuatro tramos porque no se sabe cual fue el ultimo en
+  # correr, y compara contra 'si' y no contra un numero. Un job salteado deja
+  # sus outputs en null, y en las expresiones de Actions `null == '0'` es
+  # **verdadero**: cuando los tipos no coinciden los castea a numero, null da 0
+  # y la cadena '0' tambien. Con la version anterior, `faltan == '0'` del tramo
+  # 4 salteado abrio la materializacion en la corrida 47477010060 aunque los
+  # tres tramos que corrieron reportaran 26.078, 4 y 4 pendientes. Dio la
+  # respuesta correcta por casualidad: la descarga estaba completa y los 4
+  # pendientes eran un error de conteo. Contra 'si' no hay casualidad: null
+  # castea a 0, 'si' a NaN, y nada iguala a NaN.
   materializar:
     needs: [tramo-1, tramo-2, tramo-3, tramo-4]
     if: >
       always() && (
-        needs.tramo-1.outputs.faltan == '0' ||
-        needs.tramo-2.outputs.faltan == '0' ||
-        needs.tramo-3.outputs.faltan == '0' ||
-        needs.tramo-4.outputs.faltan == '0'
+        needs.tramo-1.outputs.completo == 'si' ||
+        needs.tramo-2.outputs.completo == 'si' ||
+        needs.tramo-3.outputs.completo == 'si' ||
+        needs.tramo-4.outputs.completo == 'si'
       )
     runs-on: ubuntu-latest
     timeout-minutes: 350
@@ -141,7 +151,13 @@ jobs:
           FECHA: ${{ inputs.fecha }}
         run: python .github/scripts/verificar_warehouse.py
 
+      # El mail de contacto va aun en un job que no consulta la API. `vuce
+      # parse` arma el universo desde el zip de ARCA, y si el crudo restaurado
+      # no lo trajera lo volveria a pedir: ese request tiene que salir
+      # identificado igual que los demas.
       - name: Rematerializar las tablas del snapshot
+        env:
+          VUCE_CONTACT_EMAIL: ${{ vars.VUCE_CONTACT_EMAIL }}
         run: vuce parse --date ${{ inputs.fecha }}
 
       # Red antes de publicar: si la rematerializacion dejo alguna tabla con

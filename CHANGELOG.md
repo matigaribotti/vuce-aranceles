@@ -9,6 +9,70 @@ Append-only. Ninguna entrada se reescribe.
 
 ---
 
+## 2026-12-05
+
+**Las intervenciones del snapshot 2026-12-01 están completas.** El endpoint
+`/comex/intervenciones/posicion` dice qué organismos tienen que autorizar cada
+posición y bajo qué régimen: es la pata **no arancelaria** del dataset.
+
+| | antes | ahora |
+|---|---:|---:|
+| `intervenciones` (filas) | 28.002 | **659.669** |
+| posiciones cubiertas, 2026-12-01 | 0 | **33.037** (100%) |
+
+Las 28.002 filas previas son del snapshot 2026-09-10 y cubren sólo 1.407
+posiciones: ese pase se abandonó a mitad de camino. **No se completó
+retroactivamente a propósito.** Consultar hoy la API y fechar el resultado en
+septiembre sería afirmar que observamos en septiembre algo que observamos en
+diciembre, y las intervenciones cambian con el tiempo. El parcial de septiembre
+queda como lo que es: 1.407 posiciones genuinamente observadas ese día.
+
+Cobertura: 66.074 de 66.074 requests exitosas, cero errores permanentes, cero
+con los reintentos agotados.
+
+**Cuatro columnas de `snapshots` dejaron de ser NULL** para el 2026-12-01:
+`tiene_intervenciones`, `intervenciones_obligatorias`, `intervenciones_optativas`
+y `tiene_prohibicion`. Antes estaban en NULL porque las intervenciones no se
+habían consultado, no porque la posición no tuviera. Esa distinción sigue
+vigente para el snapshot 2026-09-10, donde 31.629 posiciones nunca se
+consultaron.
+
+Las 33.037 posiciones tienen al menos una intervención en las dos operaciones.
+En importación hay 3,73 obligatorias en promedio y 354 posiciones con
+prohibición; en exportación, 4,64 y 83. Ninguna tabla arancelaria cambió:
+`vigencias` quedó en 153.844 intervalos y `historicos_nomenclador` en 84.072.
+
+### Ritmo medido, que corrige lo estimado
+
+El pase tardó **8 h 16 m** a **2,2-2,4 req/s** sostenidos, con 166.854 intentos
+sobre 66.074 requests (ratio 2,53). Yo había proyectado ~10 h suponiendo que el
+cuello era la tasa de reintentos (3,80, medida sobre la muestra de septiembre) y
+que el ritmo sería el que `historicos` sostuvo en el runner (6,9 intentos/s).
+Las dos suposiciones fallaron: el ratio real fue 2,53 y el ritmo nunca se acercó
+al techo configurado de 8 req/s. **El cuello es cuánto tarda cada respuesta, no
+a qué ritmo se puede pedir**, así que subir `max_rps` no lo acelera. El número
+viejo del README (1,9 req/s) estaba más cerca que mi extrapolación.
+
+### Dos defectos del propio workflow, encontrados por esta corrida
+
+1. **El conteo de pendientes nunca llegaba a cero.** Contaba el universo como
+   todas las filas de `nomenclador` de la fecha, y ahí entran las filas `baja`:
+   posiciones que estaban en el snapshot anterior y ya no están en este, que
+   por eso no se piden nunca. Eran 2 posiciones por 2 operaciones, así que la
+   cadena cerró informando "4 pendientes" sobre una descarga completa.
+2. **La puerta de la materialización se abría desde un tramo que no corrió.**
+   Comparaba `faltan == '0'`, y un job salteado deja sus outputs en null: en
+   las expresiones de GitHub Actions `null == '0'` es **verdadero**, porque
+   castea los dos a número. Los tres tramos que corrieron informaron 26.078, 4
+   y 4 pendientes y aun así la materialización arrancó, por el tramo 4 que
+   estaba salteado. Dio el resultado correcto por casualidad, porque la
+   descarga estaba completa y esos 4 pendientes eran el defecto anterior. Con
+   un pase realmente incompleto habría publicado datos parciales como estado
+   oficial. Ahora la condición compara contra `'si'`, que ningún null puede
+   igualar.
+
+---
+
 ## 2026-12-03
 
 **La serie retrospectiva está completa.** `historicos` pasó de 6.500 a 33.037
