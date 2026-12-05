@@ -1,11 +1,16 @@
-name: Intervenciones (un tramo)
+name: Descarga (un tramo)
 
-# Un tramo de descarga de `/comex/intervenciones/posicion`, reutilizable.
+# Un tramo de descarga de un endpoint largo, reutilizable.
 #
-# No es para lanzar a mano: lo llama `intervenciones.yml` varias veces en
-# cadena. El pase completo medido el 2026-12-05 son 66.074 requests a 2,2-2,4
-# req/s, o sea 8 h 16 m de descarga, y un job de Actions se corta a las 6. La
-# descarga se parte en tramos y cada tramo publica lo suyo.
+# No es para lanzar a mano: lo llaman `intervenciones.yml` y `normativa.yml`
+# varias veces en cadena. Un pase que no entra en el limite de 6 horas de un
+# job de Actions se parte en tramos, y cada tramo publica lo suyo antes de
+# ceder el turno al siguiente. El de intervenciones medido el 2026-12-05 fueron
+# 66.074 requests a 2,2-2,4 req/s: 8 h 16 m.
+#
+# Esta en un solo archivo y no una copia por endpoint a proposito. La logica
+# delicada es la del encadenado, y un defecto ahi arreglado en una copia y
+# olvidado en la otra es exactamente lo que paso con `null == '0'`.
 #
 # El tramo decide si tiene sentido seguir y lo deja en el output `seguir`:
 # solo si quedan requests pendientes Y este tramo avanzo. Si no avanzo nada,
@@ -26,9 +31,18 @@ on:
       tramo:
         required: true
         type: string
+      endpoint:
+        description: "intervenciones | normativa"
+        required: true
+        type: string
+      clusters:
+        description: "Solo para normativa: 'importacion' o una lista de clusters"
+        required: false
+        type: string
+        default: ""
     outputs:
       faltan:
-        description: "Requests de intervenciones que siguen pendientes"
+        description: "Requests del endpoint que siguen pendientes"
         value: ${{ jobs.tramo.outputs.faltan }}
       seguir:
         description: "si | no: si conviene encadenar otro tramo"
@@ -102,22 +116,43 @@ jobs:
         env:
           FECHA: ${{ inputs.fecha }}
           TRAMO: ${{ inputs.tramo }}
-        run: python .github/scripts/pendiente_intervenciones.py
+          ENDPOINT: ${{ inputs.endpoint }}
+          CLUSTERS: ${{ inputs.clusters }}
+        run: python .github/scripts/pendiente.py
 
       # `continue-on-error` a proposito. `vuce snapshot` devuelve 1 si alguna
       # request quedo con los reintentos agotados, y en este endpoint eso es
       # esperable: devuelve 500 intermitentes bajo uso sostenido. Un tramo con
       # requests agotadas no es un tramo roto, es un tramo incompleto, y lo que
       # decide si seguir es el conteo de pendientes, no este codigo de salida.
-      - name: Descargar intervenciones
+      # El comando se elige aca y no se recibe como input: un comando que
+      # llega de afuera y se ejecuta en una shell es una puerta abierta, aunque
+      # hoy el unico que llama sea un workflow de este mismo repo.
+      - name: Descargar
         id: descarga
         continue-on-error: true
         env:
           VUCE_CONTACT_EMAIL: ${{ vars.VUCE_CONTACT_EMAIL }}
           VUCE_MAX_RPS: ${{ inputs.max_rps }}
+          FECHA: ${{ inputs.fecha }}
+          MINUTOS: ${{ inputs.max_minutos }}
+          ENDPOINT: ${{ inputs.endpoint }}
+          CLUSTERS: ${{ inputs.clusters }}
         run: |
-          vuce snapshot --date ${{ inputs.fecha }} --only intervenciones \
-            --max-minutes ${{ inputs.max_minutos }}
+          case "$ENDPOINT" in
+            intervenciones)
+              vuce snapshot --date "$FECHA" --only intervenciones \
+                --max-minutes "$MINUTOS"
+              ;;
+            normativa)
+              vuce normativa --date "$FECHA" --full --max-minutes "$MINUTOS" \
+                ${CLUSTERS:+--clusters "$CLUSTERS"}
+              ;;
+            *)
+              echo "::error::Endpoint desconocido: $ENDPOINT"
+              exit 1
+              ;;
+          esac
 
       # Se guarda lo descargado antes de cualquier otra cosa. Bajar no destruye
       # nada (solo appendea shards y filas de `fetch_log`), asi que publicar
@@ -144,5 +179,7 @@ jobs:
         env:
           FECHA: ${{ inputs.fecha }}
           TRAMO: ${{ inputs.tramo }}
+          ENDPOINT: ${{ inputs.endpoint }}
+          CLUSTERS: ${{ inputs.clusters }}
           DECIDIR: "si"
-        run: python .github/scripts/pendiente_intervenciones.py
+        run: python .github/scripts/pendiente.py

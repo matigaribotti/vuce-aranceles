@@ -1,0 +1,161 @@
+name: Normativa (norma fundante de cada alicuota)
+
+# Completa `/tributaciones/obtenerCluster`, que para cada alicuota devuelve el
+# decreto o la resolucion que la fundamenta. Sin esto el dataset dice que una
+# posicion paga 14% y no dice por que: con esto dice por que norma.
+#
+# `clusters` acota el pedido. Cada cluster es un tributo distinto, y pedir los
+# 225.770 del universo completo cuando interesan los 99.083 de importacion es
+# gastar contra un sitio publico por nada. El alias `importacion` son el
+# derecho extrazona e intrazona, el AEC y las dos listas nacionales de
+# excepciones: esas ultimas son justamente la norma por la que una posicion se
+# aparta del AEC, que es el objeto de estudio.
+#
+# En tramos encadenados por la misma razon que las intervenciones: no se sabe
+# de antemano si entra en el limite de 6 horas de un job, y el diseno en tramos
+# no depende de acertar la estimacion. Cada tramo publica lo suyo y el
+# siguiente arranca de ahi.
+#
+# A diferencia de las intervenciones no hay job de materializacion: `vuce
+# normativa` materializa lo que bajo al cerrar cada tramo, y es barato porque
+# reemplaza solo las tuplas que toco en vez de reconstruir el snapshot entero.
+
+on:
+  workflow_dispatch:
+    inputs:
+      fecha:
+        description: "Snapshot al que pertenece la descarga (YYYY-MM-DD)"
+        required: true
+        default: "2026-12-01"
+      clusters:
+        description: "Clusters a pedir: 'importacion', una lista como '3,5,6', o vacio para todos"
+        required: false
+        default: "importacion"
+      max_minutos:
+        description: "Presupuesto de tiempo por tramo. Al agotarse corta limpio"
+        required: false
+        default: "300"
+      max_rps:
+        description: "Techo de requests por segundo"
+        required: false
+        default: "8"
+
+# Un solo escritor del warehouse a la vez. Los tramos publican el mismo asset
+# de release, asi que dos corridas en paralelo se pisarian la ultima subida y
+# una de las dos perderia lo que bajo.
+concurrency:
+  group: vuce-snapshot
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  tramo-1:
+    uses: ./.github/workflows/descarga-chunk.yml
+    with:
+      fecha: ${{ inputs.fecha }}
+      max_minutos: ${{ inputs.max_minutos }}
+      max_rps: ${{ inputs.max_rps }}
+      tramo: "1 de 4"
+      endpoint: normativa
+      clusters: ${{ inputs.clusters }}
+
+  tramo-2:
+    needs: tramo-1
+    if: needs.tramo-1.outputs.seguir == 'si'
+    uses: ./.github/workflows/descarga-chunk.yml
+    with:
+      fecha: ${{ inputs.fecha }}
+      max_minutos: ${{ inputs.max_minutos }}
+      max_rps: ${{ inputs.max_rps }}
+      tramo: "2 de 4"
+      endpoint: normativa
+      clusters: ${{ inputs.clusters }}
+
+  tramo-3:
+    needs: tramo-2
+    if: needs.tramo-2.outputs.seguir == 'si'
+    uses: ./.github/workflows/descarga-chunk.yml
+    with:
+      fecha: ${{ inputs.fecha }}
+      max_minutos: ${{ inputs.max_minutos }}
+      max_rps: ${{ inputs.max_rps }}
+      tramo: "3 de 4"
+      endpoint: normativa
+      clusters: ${{ inputs.clusters }}
+
+  tramo-4:
+    needs: tramo-3
+    if: needs.tramo-3.outputs.seguir == 'si'
+    uses: ./.github/workflows/descarga-chunk.yml
+    with:
+      fecha: ${{ inputs.fecha }}
+      max_minutos: ${{ inputs.max_minutos }}
+      max_rps: ${{ inputs.max_rps }}
+      tramo: "4 de 4"
+      endpoint: normativa
+      clusters: ${{ inputs.clusters }}
+
+  # Solo con la descarga completa, y compara contra 'si' y no contra un numero:
+  # un job salteado deja sus outputs en null, y en las expresiones de Actions
+  # `null == '0'` es verdadero porque castea los dos a numero.
+  cerrar:
+    needs: [tramo-1, tramo-2, tramo-3, tramo-4]
+    if: >
+      always() && (
+        needs.tramo-1.outputs.completo == 'si' ||
+        needs.tramo-2.outputs.completo == 'si' ||
+        needs.tramo-3.outputs.completo == 'si' ||
+        needs.tramo-4.outputs.completo == 'si'
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -e .
+
+      - name: Restaurar el warehouse
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p data
+          gh release download warehouse --pattern warehouse.duckdb --dir data --clobber
+          ls -la data/warehouse.duckdb
+
+      - name: Cuanta normativa quedo
+        run: |
+          python - <<'PY'
+          import duckdb
+          con = duckdb.connect("data/warehouse.duckdb", read_only=True)
+          n = con.execute("SELECT count(*) FROM normativa").fetchone()[0]
+          print(f"normativa: {n:,} filas")
+          for fila in con.execute(
+              "SELECT cluster, count(*) FROM normativa GROUP BY 1 ORDER BY 2 DESC"
+          ).fetchall():
+              print(f"  cluster {fila[0]:<4}{fila[1]:>10,}")
+          if n == 0:
+              print("::error::La tabla normativa quedo vacia")
+              raise SystemExit(1)
+          PY
+
+      - name: Exportar y reportar
+        env:
+          VUCE_CONTACT_EMAIL: ${{ vars.VUCE_CONTACT_EMAIL }}
+        run: |
+          vuce export --date ${{ inputs.fecha }}
+          vuce report --date ${{ inputs.fecha }}
+
+      - name: Commitear reporte y exports
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f reports/ data/out/*.parquet
+          git diff --staged --quiet || {
+            git commit -m "Normativa ${{ inputs.fecha }}: reporte y exports"
+            git push
+          }

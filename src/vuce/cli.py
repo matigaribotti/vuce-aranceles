@@ -138,15 +138,25 @@ def cmd_snapshot(args: argparse.Namespace) -> int:
     return 1 if fallidas else 0
 
 
+def _clusters(valor: str | None) -> set[int] | None:
+    """Traduce `--clusters`: un alias conocido o una lista de numeros."""
+    if not valor:
+        return None
+    if valor == "importacion":
+        return set(normativa.CLUSTERS_IMPORTACION)
+    return {int(x) for x in valor.replace(" ", "").split(",") if x}
+
+
 def cmd_normativa(args: argparse.Namespace) -> int:
     snapshot_date = _fecha(args.date)
     _configurar_logging(snapshot_date, args.verbose)
     paths = SnapshotPaths(snapshot_date)
+    clusters = _clusters(args.clusters)
 
     async def run() -> int:
         with warehouse.connect() as connection:
             tuplas = normativa.tuplas_pendientes(
-                connection, snapshot_date, solo_cambios=not args.full
+                connection, snapshot_date, solo_cambios=not args.full, clusters=clusters
             )
             if not tuplas:
                 print("No hay tuplas de normativa pendientes.")
@@ -157,7 +167,12 @@ def cmd_normativa(args: argparse.Namespace) -> int:
             fetch_log = FetchLog(connection, snapshot_date)
             async with VuceClient(concurrency=args.concurrency or 5) as client:
                 stats = await normativa.fetch(
-                    client, RawWriter(), fetch_log, paths, tuplas
+                    client,
+                    RawWriter(),
+                    fetch_log,
+                    paths,
+                    tuplas,
+                    limite_minutos=args.max_minutes,
                 )
             fetch_log.flush()
             normativa.materializar(connection, snapshot_date)
@@ -301,6 +316,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--full", action="store_true", help="Backfill completo en vez de deltas")
     p.add_argument("--dry-run", action="store_true", help="Solo cuenta las tuplas pendientes")
     p.add_argument("--concurrency", type=int)
+    p.add_argument("--max-minutes", type=float, help="Presupuesto de tiempo; al agotarse corta limpio")
+    p.add_argument(
+        "--clusters",
+        help="Clusters a pedir: 'importacion' o una lista como '3,5,6'. Por defecto todos",
+    )
     p.set_defaults(func=cmd_normativa)
 
     p = sub.add_parser("parse", help="Reconstruye las tablas derivadas desde data/raw")

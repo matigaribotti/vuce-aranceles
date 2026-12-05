@@ -52,42 +52,46 @@ permissions:
 
 jobs:
   tramo-1:
-    uses: ./.github/workflows/intervenciones-chunk.yml
+    uses: ./.github/workflows/descarga-chunk.yml
     with:
       fecha: ${{ inputs.fecha }}
       max_minutos: ${{ inputs.max_minutos }}
       max_rps: ${{ inputs.max_rps }}
       tramo: "1 de 4"
+      endpoint: intervenciones
 
   tramo-2:
     needs: tramo-1
     if: needs.tramo-1.outputs.seguir == 'si'
-    uses: ./.github/workflows/intervenciones-chunk.yml
+    uses: ./.github/workflows/descarga-chunk.yml
     with:
       fecha: ${{ inputs.fecha }}
       max_minutos: ${{ inputs.max_minutos }}
       max_rps: ${{ inputs.max_rps }}
       tramo: "2 de 4"
+      endpoint: intervenciones
 
   tramo-3:
     needs: tramo-2
     if: needs.tramo-2.outputs.seguir == 'si'
-    uses: ./.github/workflows/intervenciones-chunk.yml
+    uses: ./.github/workflows/descarga-chunk.yml
     with:
       fecha: ${{ inputs.fecha }}
       max_minutos: ${{ inputs.max_minutos }}
       max_rps: ${{ inputs.max_rps }}
       tramo: "3 de 4"
+      endpoint: intervenciones
 
   tramo-4:
     needs: tramo-3
     if: needs.tramo-3.outputs.seguir == 'si'
-    uses: ./.github/workflows/intervenciones-chunk.yml
+    uses: ./.github/workflows/descarga-chunk.yml
     with:
       fecha: ${{ inputs.fecha }}
       max_minutos: ${{ inputs.max_minutos }}
       max_rps: ${{ inputs.max_rps }}
       tramo: "4 de 4"
+      endpoint: intervenciones
 
   # Solo si la descarga quedo completa. `vuce parse` borra las filas del
   # snapshot y las reinserta desde el crudo, tarda hora y media de CPU y no se
