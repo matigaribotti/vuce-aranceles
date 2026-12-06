@@ -41,6 +41,31 @@ CLUSTERS_IMPORTACION: dict[int, str] = {
 }
 
 
+# Una tupla se pide una vez por snapshot y despues deja de estar pendiente,
+# aunque no haya dejado ni una fila en `normativa`.
+#
+# Por que hace falta: la API contesta 200 con un payload sin lista `normativa`
+# para una alicuota que no tiene norma publicada. Eso no deja filas, y el
+# pendiente se definia como "tupla de `tributos` sin filas en `normativa`", asi
+# que esas tuplas quedaban pendientes para siempre. En el backfill del
+# 2026-12-01 fueron 439 de 99.083: los dos tramos las contaron como faltantes,
+# el segundo no avanzo, la cadena se corto con un aviso y el job de cierre
+# quedo salteado, con la descarga completa.
+#
+# Se filtra por `snapshot_date`, asi que el snapshot siguiente las vuelve a
+# preguntar una vez. Es lo que corresponde: una norma puede publicarse despues,
+# y 439 requests por snapshot no son nada.
+YA_PREGUNTADA = """
+  AND NOT EXISTS (
+    SELECT 1 FROM fetch_log f
+    WHERE f.snapshot_date = ? AND f.endpoint = 'normativa'
+      AND f.status IN ('ok', 'permanente')
+      AND f.posicion_sim = {alias}.posicion_definicion || '|' || CAST({alias}.cluster AS VARCHAR)
+      AND f.operacion = {alias}.operacion
+  )
+"""
+
+
 def _task(definicion: str, operacion: str, cluster: int) -> Task:
     posicion = _con_puntos(definicion)
     return Task(
@@ -88,9 +113,10 @@ def tuplas_pendientes(
             WHERE t.fecha_snapshot = ? AND t.posicion_definicion <> ''
               AND n.posicion_definicion IS NULL
             """
+            + YA_PREGUNTADA.format(alias="t")
             + filtro
             + " ORDER BY 1, 2, 3",
-            [snapshot_date],
+            [snapshot_date, snapshot_date],
         ).fetchall()
         return [(str(a), str(b), int(c)) for a, b, c in filas]
 
@@ -118,9 +144,10 @@ def tuplas_pendientes(
         WHERE a.fecha_snapshot = ? AND a.posicion_definicion <> ''
           AND (b.valor IS DISTINCT FROM a.valor OR n.posicion_definicion IS NULL)
         """
+        + YA_PREGUNTADA.format(alias="a")
         + filtro.replace(" t.cluster ", " a.cluster ")
         + " ORDER BY 1, 2, 3",
-        [previo[0], snapshot_date],
+        [previo[0], snapshot_date, snapshot_date],
     ).fetchall()
     return [(str(a), str(b), int(c)) for a, b, c in filas]
 

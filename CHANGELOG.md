@@ -9,6 +9,60 @@ Append-only. Ninguna entrada se reescribe.
 
 ---
 
+## 2026-12-06: la normativa de importación, y dos defectos que destapó
+
+### Backfill completo de la norma fundante
+
+Las 99.083 tuplas de los seis clusters de importación quedaron preguntadas:
+**328.176 filas de normativa sobre 98.644 tuplas**, en 4 h 02 m y dos tramos,
+sin una sola request perdida (99.083 respuestas HTTP 200, todas en el primer
+intento). Desde este snapshot el dataset no dice solamente que una posición
+paga 14%: dice por qué decreto o resolución lo paga.
+
+Cobertura por cluster (tuplas con norma): AEC 33.037, intrazona 33.031,
+extrazona 32.510, lista nacional de excepciones 66.
+
+**439 tuplas contestaron sin norma.** No son un faltante: la fuente responde y
+no publica cuál norma fundamenta esa alícuota. Casi todas son el derecho
+extrazona definido a nivel NCM8 (319) y las listas nacionales de excepciones
+(102). Los clusters de bienes usados (7 tuplas) y la lista del Dec. 460/23
+(19 tuplas) no trajeron norma en ningún caso.
+
+Esto importa para quien analice: **un `INNER JOIN` entre `tributos` y
+`normativa` borra esas 439 alícuotas en silencio.** El reporte de cada snapshot
+ahora publica el número en el chequeo `alicuotas_sin_norma`, y el diccionario
+de datos explica cómo distinguir "se preguntó y no hay norma" de "no se
+preguntó".
+
+### Defecto 1: el pendiente de normativa nunca llegaba a cero
+
+El contador definía pendiente como "tupla de `tributos` sin filas en
+`normativa`". Una tupla que contesta sin norma no deja filas, así que esas 439
+quedaban pendientes para siempre. El tramo 2 las volvió a listar, no avanzó, la
+cadena se cortó con una advertencia y **el job de cierre quedó salteado con la
+descarga completa**: la normativa se publicó igual porque se materializa en
+cada tramo, pero el reporte y los exports de esa corrida no se generaron.
+
+Ahora una tupla deja de estar pendiente cuando se preguntó en ese snapshot,
+tenga norma o no. Se filtra por fecha de snapshot, así que el siguiente las
+vuelve a preguntar una vez: una norma puede publicarse después, y 439 requests
+por snapshot no son nada. Es la misma política que para la historia no medida.
+
+### Defecto 2: el guardia de publicación habría volteado el semanal
+
+El paso que cuenta filas antes de rematerializar abre el warehouse en modo
+lectura, así que no puede aplicar el esquema. Al preguntar por
+`posiciones_vigencia` —agregada al código el 5 de diciembre y todavía ausente
+del warehouse publicado— tiraba un error de catálogo y volteaba el paso.
+
+La primera corrida del semanal, programada para el 2026-12-06 a las 07:00 UTC,
+se habría caído ahí: **el defecto estaba en el camino de toda materialización,
+no en una rama rara.** Ahora una tabla que no existe no se compara, que es lo
+correcto: no puede haber encogido algo que no estaba. `historicos_cobertura`
+entró además a la lista de tablas vigiladas, que no estaba.
+
+---
+
 ## 2026-12-05 (segunda entrada): trazabilidad de posiciones y cobertura de la historia
 
 Cuatro cambios de estructura, ninguno de ellos una corrección de datos ya

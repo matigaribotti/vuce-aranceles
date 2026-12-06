@@ -25,7 +25,14 @@ from pathlib import Path
 import duckdb
 
 # Tablas con una fila por posicion y snapshot: se cuentan para la fecha.
-POR_SNAPSHOT = ("snapshots", "tributos", "nomenclador", "preferencias", "intervenciones")
+POR_SNAPSHOT = (
+    "snapshots",
+    "tributos",
+    "nomenclador",
+    "preferencias",
+    "intervenciones",
+    "historicos_cobertura",
+)
 
 # Tablas que no se particionan por snapshot: se cuentan enteras.
 GLOBALES = (
@@ -39,19 +46,45 @@ GLOBALES = (
 ANTES = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "conteos_antes.json"
 
 
+def _existentes(connection: duckdb.DuckDBPyConnection) -> set[str]:
+    """Que tablas hay realmente en el warehouse que se restauro.
+
+    Se abre en modo lectura a proposito, asi que no se puede aplicar el
+    esquema: una tabla agregada al codigo despues de la ultima publicacion
+    todavia no existe en el archivo. Preguntarle por ella tiraba un error de
+    catalogo y volteaba el paso. El 2026-12-06 eso habria volteado la primera
+    corrida del semanal, porque el warehouse publicado era anterior a
+    `posiciones_vigencia`, `correspondencias` e `historicos_cobertura`.
+
+    Una tabla que no existe no se compara: no se puede haber encogido algo que
+    no estaba. Y despues del parseo si existe, porque todo comando que escribe
+    abre con `connect()`, que aplica el esquema completo.
+    """
+    filas = connection.execute(
+        "SELECT table_name FROM information_schema.tables WHERE table_schema = 'main'"
+    ).fetchall()
+    return {str(f[0]) for f in filas}
+
+
 def _conteos(fecha: str) -> dict[str, int]:
     connection = duckdb.connect("data/warehouse.duckdb", read_only=True)
     try:
+        hay = _existentes(connection)
+        ausentes = [t for t in POR_SNAPSHOT + GLOBALES if t not in hay]
+        if ausentes:
+            print(f"  (todavia no existen: {', '.join(ausentes)})")
         conteos = {
             tabla: connection.execute(
                 f"SELECT count(*) FROM {tabla} WHERE fecha_snapshot = ?", [fecha]
             ).fetchone()[0]
             for tabla in POR_SNAPSHOT
+            if tabla in hay
         }
         conteos.update(
             {
                 tabla: connection.execute(f"SELECT count(*) FROM {tabla}").fetchone()[0]
                 for tabla in GLOBALES
+                if tabla in hay
             }
         )
     finally:

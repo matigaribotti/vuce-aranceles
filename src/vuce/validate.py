@@ -331,12 +331,75 @@ def _corte_de_fuente_vigencias(
     ]
 
 
+def _alicuotas_sin_norma(
+    connection: duckdb.DuckDBPyConnection, snapshot_date: date
+) -> list[Chequeo]:
+    """Alicuotas que se preguntaron y volvieron sin norma que las fundamente.
+
+    A diferencia de la historia no medida, aca la respuesta **si** es una
+    respuesta: HTTP 200 con un payload que no trae lista `normativa`. O sea que
+    la fuente no publica la norma de esa alicuota, no que falte bajarla.
+    Distinguir las dos cosas importa porque un cruce que una `tributos` con
+    `normativa` las pierde en silencio, y quien lea el resultado va a pensar
+    que esas alicuotas no existen.
+
+    Se cuenta solo sobre lo preguntado: un cluster que nunca se pidio no es una
+    alicuota sin norma, es una alicuota sin medir, y aparece como tal porque no
+    tiene fila en `fetch_log`.
+    """
+    fila = connection.execute(
+        """
+        SELECT count(*) FILTER (WHERE NOT tiene), count(*)
+        FROM (
+          SELECT DISTINCT t.posicion_definicion, t.operacion, t.cluster,
+                 EXISTS (
+                   SELECT 1 FROM normativa n
+                   WHERE n.posicion_definicion = t.posicion_definicion
+                     AND n.operacion = t.operacion AND n.cluster = t.cluster
+                 ) AS tiene
+          FROM tributos t
+          JOIN fetch_log f
+            ON f.snapshot_date = ? AND f.endpoint = 'normativa'
+           AND f.status IN ('ok', 'permanente')
+           AND f.posicion_sim = t.posicion_definicion || '|' || CAST(t.cluster AS VARCHAR)
+           AND f.operacion = t.operacion
+          WHERE t.fecha_snapshot = ? AND t.posicion_definicion <> ''
+        ) p
+        """,
+        [snapshot_date, snapshot_date],
+    ).fetchone()
+    if not fila or not fila[1]:
+        return []
+    sin_norma, preguntadas = int(fila[0]), int(fila[1])
+    if not sin_norma:
+        return [
+            Chequeo(
+                "alicuotas_sin_norma",
+                OK,
+                "0",
+                f"Las {preguntadas:,} alicuotas preguntadas trajeron su norma",
+            )
+        ]
+    return [
+        Chequeo(
+            "alicuotas_sin_norma",
+            WARNING,
+            str(sin_norma),
+            f"{sin_norma:,} de {preguntadas:,} alicuotas preguntadas volvieron "
+            "sin norma: la fuente contesta pero no publica cual la fundamenta. "
+            "**No son tuplas que falte bajar.** Un cruce con `normativa` las "
+            "pierde salvo que sea un LEFT JOIN",
+        )
+    ]
+
+
 def validar(
     connection: duckdb.DuckDBPyConnection, snapshot_date: date, universo: int
 ) -> list[Chequeo]:
     chequeos: list[Chequeo] = []
     chequeos += _cobertura(connection, snapshot_date, universo)
     chequeos += _historia_no_medida(connection, snapshot_date)
+    chequeos += _alicuotas_sin_norma(connection, snapshot_date)
     chequeos += _fallas(connection, snapshot_date)
     chequeos += _rango_alicuotas(connection, snapshot_date)
     chequeos += _altas_bajas(connection, snapshot_date)

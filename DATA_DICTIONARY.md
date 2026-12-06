@@ -226,6 +226,21 @@ Norma que fundamenta cada alícuota. Se une a `tributos` por
 | `orden` | Posición en la lista; una alícuota puede tener varias normas |
 | `primera_vez_visto` | Snapshot en que se capturó |
 
+**Cobertura, y por qué hay que cruzarla con `LEFT JOIN`.** No toda alícuota
+tiene norma publicada. En el snapshot 2026-12-01 se preguntaron las 99.083
+tuplas de los clusters de importación y 439 volvieron con respuesta pero sin
+norma: la fuente contesta y no dice cuál la fundamenta. Un `INNER JOIN` entre
+`tributos` y `normativa` las borra en silencio, y el resultado parece decir
+que esas alícuotas no existen. El chequeo `alicuotas_sin_norma` del reporte
+publica el número de cada snapshot.
+
+Que una tupla no esté acá puede significar dos cosas distintas, y se
+distinguen por `fetch_log`: si tiene fila `ok` para el endpoint `normativa`,
+se preguntó y la fuente no publicó norma; si no la tiene, nunca se preguntó.
+Los clusters de exportación e impuestos internos están en el segundo caso por
+decisión: se recolectan solo los seis de importación (ver `CLUSTERS_IMPORTACION`
+en `src/vuce/normativa.py`).
+
 ---
 
 ## Tabla `preferencias` (formato largo)
