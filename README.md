@@ -116,26 +116,45 @@ Concurrencia 5, que es el límite que nos autoimponemos contra un sitio público
 El crawl del árbol se corrió completo, de punta a punta: 14.357 requests, cero
 errores, cero HTTP 429.
 
-### Proyectado
+### Medido
 
-Extrapolado de las tasas medidas por endpoint durante el reconocimiento. Es una
-estimación, no una medición.
+Todo lo de abajo está **medido** con el techo de 8 req/s vigente, no
+extrapolado. Las cifras viejas de esta tabla eran de septiembre, de antes de que
+existiera el techo de velocidad, y subestimaban el tiempo a la mitad: la base
+decía 1 h 50 m y son 3 h 32 m.
 
-| Corrida | Requests | Tiempo estimado | Crudo |
-|---|---:|---:|---:|
-| **Semanal** (árbol + tributaciones + preferencias) | ~101.400 | **1 h 30 m – 1 h 50 m** | ~430 MB |
-| **Mensual** (solo intervenciones) | ~66.100 | **~9 h 40 m**, en 4 tramos | ~1,35 GB |
-| Backfill de históricos (una vez) | 33.036 | ~30 m | ~40 MB |
-| Backfill de normativa (una vez) | ~280.000 | **1 h 30 m – 2 h** | ~300 MB |
+| Endpoint | Requests | Tiempo | Medido en |
+|---|---:|---:|---|
+| `tree` | 14.354 | **30 m** | 2026-12-01 |
+| `preferencias` | 21.008 | **44 m** | 2026-12-01 |
+| `tributaciones` | 66.074 | **138 m** | 2026-12-01 |
+| `historicos` | 33.037 | **195 m** | 2026-12-03 |
+| `intervenciones` | 66.074 | **496 m** (8 h 16 m) | 2026-12-05 |
+| `vuce parse` (sin red) | — | **120 m** | 2026-12-05 |
 
-Comprimido, el snapshot semanal ocupa ~45 MB y el mensual ~130 MB.
+El snapshot semanal es el árbol, las preferencias, las tributaciones y la serie
+retrospectiva: **~6 h 30 m de descarga más 2 h de parseo**, que no entran en un
+job de 6 h y por eso corre en jobs encadenados. Las intervenciones corren
+aparte, el día 1 de cada mes, también en tramos.
 
-> **El techo de 1,9 req/s de las intervenciones quedó desactualizado.** Se midió
-> desde una conexión residencial y con el circuit breaker viejo. Desde un runner
-> de GitHub, `historicos` sostuvo 6,9 intentos/s con el techo puesto en 8, y las
-> intervenciones piden 3,80 intentos por request: un pase completo son ~251.000
-> intentos y **~10 horas**, que tampoco entran en un job de 6, así que
-> `intervenciones.yml` corre en tramos encadenados. Ver
+Un detalle que importa al estimar: el tiempo de un endpoint **no** es sus
+requests divididas por el techo de velocidad. `historicos` pide 2,4 intentos por
+request e `intervenciones` 2,5, así que con el techo en 8 el ritmo efectivo es
+de 2,2 a 2,9 req/s. Subir el techo no los acelera: el cuello es la latencia de
+cada respuesta.
+
+Comprimido, el crudo del snapshot con intervenciones adentro ocupa ~412 MB.
+
+> **Sobre el viejo techo de 1,9 req/s de las intervenciones.** Se midió desde
+> una conexión residencial y con el circuit breaker viejo, y por eso se lo dio
+> por obsoleto. El pase completo del 2026-12-05 lo dejó en su lugar: sostuvo
+> **2,2 a 2,4 req/s** con el techo configurado en 8. O sea que el número viejo
+> estaba cerca, y la extrapolación que lo reemplazaba —hecha multiplicando el
+> ratio de reintentos por el ritmo de otro endpoint, y que daba ~10 horas— falló
+> en los dos parámetros. Lo real fueron 8 h 16 m y un ratio de 2,53.
+>
+> La lección quedó en el diseño y no sólo en el texto: los workflows largos
+> corren en tramos encadenados, que no dependen de acertar la estimación. Ver
 > [LIMITES_API.md](LIMITES_API.md) sección −1.
 
 > El backfill de normativa resultó bastante más barato de lo estimado en
@@ -216,7 +235,7 @@ Workflows en `.github/workflows/`:
 
 | Workflow | Cuándo | Qué hace |
 |---|---|---|
-| `snapshot-semanal.yml` | Domingos 07:00 UTC (cron desactivado) | Árbol, tributaciones, preferencias, normativa (deltas), vigencias, reporte |
+| `snapshot-semanal.yml` | Domingos 07:00 UTC | Árbol, preferencias, tributaciones y serie retrospectiva, en jobs encadenados; después parseo, normativa (deltas de importación), vigencias, correspondencias y reporte |
 | `intervenciones.yml` | Día 1 de cada mes, y manual | Pase completo de intervenciones en tramos encadenados, y la materialización al cerrar |
 | `normativa.yml` | Manual | Norma fundante, en tramos encadenados y acotable por tributo |
 | `descarga-chunk.yml` | — | Un tramo de descarga; lo llaman los dos de arriba, no se lanza solo |

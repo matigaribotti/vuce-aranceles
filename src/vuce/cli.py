@@ -144,7 +144,16 @@ def cmd_snapshot(args: argparse.Namespace) -> int:
     for endpoint, stats in resultado.por_endpoint.items():
         print(f"  {endpoint:<16} {stats.resumen()}")
     fallidas = sum(s.agotado for s in resultado.por_endpoint.values())
-    return 1 if fallidas else 0
+    # Un endpoint cortado por presupuesto de tiempo o abandonado por el breaker
+    # tambien tiene que dar codigo distinto de cero. Si no, el workflow lo ve
+    # como exito y el paso siguiente materializa un snapshot truncado: la
+    # cobertura reportada seria la de lo que se pidio, no la de lo que falta.
+    # Los workflows que bajan en tramos ya esperan este codigo y lo toleran con
+    # `continue-on-error`, decidiendo por el conteo de pendientes.
+    incompletos = [e for e, s in resultado.por_endpoint.items() if s.incompleto]
+    if incompletos:
+        print(f"\nIncompleto: {', '.join(incompletos)}. Reejecutar retoma donde quedo.")
+    return 1 if fallidas or incompletos else 0
 
 
 def _clusters(valor: str | None) -> set[int] | None:

@@ -1,13 +1,46 @@
 name: Snapshot semanal
 
-# Corre el snapshot semanal: arbol del nomenclador, tributaciones y
-# preferencias. Las intervenciones van en un workflow mensual aparte
-# (snapshot-mensual.yml) porque son el 76% del volumen; separarlas mantiene
-# cada job holgadamente por debajo del limite de 6 h de los runners.
+# Toma un snapshot nuevo: arbol del nomenclador, tributaciones, preferencias y
+# la serie retrospectiva. Las intervenciones van aparte, en `intervenciones.yml`
+# el dia 1 de cada mes, porque son el 76% del volumen y 8 h 16 m de descarga.
 #
-# Concurrencia: 5 requests simultaneas, un solo job. No se shardea en paralelo
-# a proposito: 8 shards x 5 serian 40 requests simultaneas contra un sitio
-# publico de gobierno.
+# Concurrencia: 5 requests simultaneas. No se shardea en paralelo a proposito:
+# 8 shards x 5 serian 40 requests simultaneas contra un sitio publico de
+# gobierno.
+#
+# ## Por que esta partido en jobs
+#
+# La version anterior hacia todo en un job y publicaba al final. Eso significaba
+# que un fallo en el parseo tiraba a la basura la descarga entera, que es
+# exactamente lo que costo la corrida 46969702167. Ahora cada descarga publica
+# lo suyo en cuanto termina, antes de que corra cualquier cosa que pueda fallar.
+#
+# Y no entra en un job. Con el techo de 8 req/s vigente, medido sobre el
+# snapshot 2026-12-01:
+#
+#   tree             14.354 req    30 min
+#   preferencias     21.008 req    44 min
+#   tributaciones    66.074 req   138 min
+#   historicos       33.037 req   195 min
+#   parse                         120 min
+#   ------------------------------------------
+#   total                      ~8 h 45 m
+#
+# contra el limite de 6 h de un runner. (El README decia 1 h 50 m para la base:
+# esa cifra es de septiembre, de antes de que existiera el techo de velocidad,
+# cuando tributaciones corria a 67 req/s. Quedo corregida.)
+#
+# Tributaciones corre en su propio job porque es el 65% de las requests de la
+# base y dos tercios de su tiempo. Juntarla con el resto obliga a un
+# presupuesto por endpoint que no compone: `--max-minutes` es por endpoint, asi
+# que el techo del job seria la suma de los tres y no cabria.
+#
+# ## Por que la serie retrospectiva corre cada semana
+#
+# No es un backfill que se cierre. El pase del 2026-12-01 trajo 646 eventos de
+# 220 posiciones fechados **entre** nuestros dos snapshots: cambios que por
+# nuestra cuenta solo sabriamos ubicados en una ventana de 82 dias, y que la
+# serie fecha al dia y con su norma.
 
 on:
   schedule:
@@ -15,7 +48,7 @@ on:
   workflow_dispatch:
     inputs:
       fecha:
-        description: "Fecha del snapshot (YYYY-MM-DD). Vacio = hoy"
+        description: "Fecha del snapshot (YYYY-MM-DD). Vacio = hoy en UTC"
         required: false
       capitulos:
         description: "Capitulos, ej. '17' o '01-10'. Vacio = todos"
@@ -43,24 +76,39 @@ jobs:
         env:
           VUCE_CONTACT_EMAIL: ${{ vars.VUCE_CONTACT_EMAIL }}
 
-  snapshot:
-    name: Descargar y materializar
-    needs: smoke
+  # La fecha se resuelve una sola vez y se pasa a los demas jobs. Resolverla en
+  # cada job es un error latente: la cadena puede durar mas de ocho horas y
+  # cruzar la medianoche UTC, y entonces un job publicaria el crudo bajo una
+  # fecha distinta de la que uso para bajarlo.
+  fecha:
+    name: Fecha del snapshot
+    runs-on: ubuntu-latest
+    outputs:
+      fecha: ${{ steps.resolver.outputs.fecha }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install duckdb==1.5.5
+      - id: resolver
+        env:
+          FECHA_PEDIDA: ${{ inputs.fecha }}
+          MODO: nuevo
+        run: python .github/scripts/fecha_objetivo.py
+
+  base:
+    name: Arbol y preferencias
+    needs: [smoke, fecha]
     runs-on: ubuntu-latest
     timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
           cache: pip
-
       - run: pip install -e .
-
-      - name: Fecha del snapshot
-        id: fecha
-        run: echo "valor=${{ inputs.fecha || '' }}" >> "$GITHUB_OUTPUT"
 
       - name: Restaurar warehouse del ultimo release
         env:
@@ -79,42 +127,261 @@ jobs:
             vuce init
           fi
 
-      - name: Snapshot
+      # Si este job ya corrio y se cayo, el crudo de la fecha esta publicado y
+      # hay que traerlo. Sin esto, una reejecucion arrancaba con el directorio
+      # vacio mientras `fetch_log` ya decia que esas requests estaban hechas:
+      # el fetcher las salteaba, sus shards no volvian a escribirse y el parseo
+      # materializaba un snapshot incompleto reportando 100% de cobertura.
+      # Perdida de datos en silencio, no un error visible.
+      - name: Restaurar el crudo si ya existe
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FECHA: ${{ needs.fecha.outputs.fecha }}
+        run: |
+          mkdir -p data/raw
+          if gh release download "raw-$FECHA" --pattern "raw-$FECHA.tar.gz" --dir . --clobber 2>/dev/null; then
+            tar -xzf "raw-$FECHA.tar.gz" -C data/raw
+            find data/raw -name '._*' -delete
+            echo "Crudo previo restaurado: $(du -sh "data/raw/$FECHA" | cut -f1)"
+            vuce verificar-crudo --date "$FECHA"
+          else
+            echo "No hay crudo previo de $FECHA: es la primera corrida de este snapshot"
+          fi
+
+      # `--max-minutes` es por endpoint y es una valvula, no un plan: 30 y 44
+      # min medidos contra un techo de 120. El arbol no respeta el techo porque
+      # es un crawl y no una lista de requests, pero son 30 min.
+      # Si alguno se corta, `vuce snapshot` devuelve error, este job falla y la
+      # materializacion no corre, asi que no se publica un snapshot truncado.
+      - name: Descargar arbol y preferencias
         env:
           VUCE_CONTACT_EMAIL: ${{ vars.VUCE_CONTACT_EMAIL }}
           VUCE_MAX_CONCURRENCY: "5"
+          FECHA: ${{ needs.fecha.outputs.fecha }}
+          CAPITULOS: ${{ inputs.capitulos }}
         run: |
-          vuce snapshot \
-            ${{ steps.fecha.outputs.valor && format('--date {0}', steps.fecha.outputs.valor) || '' }} \
-            ${{ inputs.capitulos && format('--chapters {0}', inputs.capitulos) || '' }} \
-            --intervenciones no
+          vuce snapshot --date "$FECHA" \
+            --only tree,preferencias \
+            --max-minutes 120 \
+            ${CAPITULOS:+--chapters "$CAPITULOS"}
 
-      - name: Parsear, normativa (deltas), vigencias y exports
+      # Se publica aun si la descarga se cayo: bajar solo appendea shards y
+      # filas de `fetch_log`, asi que lo que entro hasta el corte es valido y
+      # deja la reejecucion arrancando desde ahi.
+      - name: Publicar lo descargado
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FECHA: ${{ needs.fecha.outputs.fecha }}
+        run: |
+          tar -czf "raw-$FECHA.tar.gz" -C data/raw "$FECHA"
+          gh release create "raw-$FECHA" --title "Crudo $FECHA" \
+            --notes "Respuestas crudas del snapshot $FECHA" 2>/dev/null || true
+          gh release upload "raw-$FECHA" "raw-$FECHA.tar.gz" --clobber
+          gh release create warehouse --title "Warehouse" \
+            --notes "Warehouse DuckDB acumulado" 2>/dev/null || true
+          gh release upload warehouse data/warehouse.duckdb --clobber
+
+  tributaciones:
+    name: Tributaciones
+    needs: [fecha, base]
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -e .
+
+      - name: Restaurar warehouse y crudo
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FECHA: ${{ needs.fecha.outputs.fecha }}
+        run: |
+          mkdir -p data/raw
+          gh release download warehouse --pattern warehouse.duckdb --dir data --clobber
+          gh release download "raw-$FECHA" --pattern "raw-$FECHA.tar.gz" --dir . --clobber
+          tar -xzf "raw-$FECHA.tar.gz" -C data/raw
+          find data/raw -name '._*' -delete
+
+      - name: Verificar el crudo restaurado
+        id: crudo
+        run: vuce verificar-crudo --date ${{ needs.fecha.outputs.fecha }}
+
+      # 138 min medidos contra un techo de 300: margen de 117%.
+      - name: Descargar tributaciones
+        env:
+          VUCE_CONTACT_EMAIL: ${{ vars.VUCE_CONTACT_EMAIL }}
+          VUCE_MAX_CONCURRENCY: "5"
+          FECHA: ${{ needs.fecha.outputs.fecha }}
+          CAPITULOS: ${{ inputs.capitulos }}
+        run: |
+          vuce snapshot --date "$FECHA" --only tributaciones \
+            --max-minutes 300 \
+            ${CAPITULOS:+--chapters "$CAPITULOS"}
+
+      - name: Publicar lo descargado
+        if: always() && steps.crudo.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FECHA: ${{ needs.fecha.outputs.fecha }}
+        run: |
+          tar -czf "raw-$FECHA.tar.gz" -C data/raw "$FECHA"
+          gh release upload "raw-$FECHA" "raw-$FECHA.tar.gz" --clobber
+          gh release upload warehouse data/warehouse.duckdb --clobber
+
+  historicos:
+    name: Serie retrospectiva
+    needs: [fecha, tributaciones]
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -e .
+
+      - name: Restaurar warehouse y crudo
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FECHA: ${{ needs.fecha.outputs.fecha }}
+        run: |
+          mkdir -p data/raw
+          gh release download warehouse --pattern warehouse.duckdb --dir data --clobber
+          gh release download "raw-$FECHA" --pattern "raw-$FECHA.tar.gz" --dir . --clobber
+          tar -xzf "raw-$FECHA.tar.gz" -C data/raw
+          find data/raw -name '._*' -delete
+
+      - name: Verificar el crudo restaurado
+        id: crudo
+        run: vuce verificar-crudo --date ${{ needs.fecha.outputs.fecha }}
+
+      # 195 min medidos (33.037 req a 2,85 req/s efectivos) contra un techo de
+      # 300. El ritmo efectivo es menor que el techo de 8 porque este endpoint
+      # pide 2,4 intentos por request.
+      - name: Descargar la serie retrospectiva
         env:
           VUCE_CONTACT_EMAIL: ${{ vars.VUCE_CONTACT_EMAIL }}
         run: |
-          FECHA_ARG="${{ steps.fecha.outputs.valor && format('--date {0}', steps.fecha.outputs.valor) || '' }}"
-          vuce parse $FECHA_ARG
-          vuce normativa $FECHA_ARG
-          vuce vigencias $FECHA_ARG
-          vuce export $FECHA_ARG
-          vuce report $FECHA_ARG
+          vuce snapshot --date ${{ needs.fecha.outputs.fecha }} \
+            --only historicos --max-minutes 300
+
+      # Las que contestaron HTTP 200 con el cuerpo vacio no se midieron, y eso
+      # no es "no tienen historia": 11 posiciones que en el snapshot 2026-09-10
+      # contestaron con historia contestaron vacio en el 2026-12-01. Son unas
+      # 113 requests y se reintentan dentro del mismo pase.
+      - name: Reintentar las que no contestaron
+        continue-on-error: true
+        env:
+          VUCE_CONTACT_EMAIL: ${{ vars.VUCE_CONTACT_EMAIL }}
+        run: |
+          vuce historicos-pendientes --date ${{ needs.fecha.outputs.fecha }} --reintentar
+
+      - name: Publicar lo descargado
+        if: always() && steps.crudo.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FECHA: ${{ needs.fecha.outputs.fecha }}
+        run: |
+          tar -czf "raw-$FECHA.tar.gz" -C data/raw "$FECHA"
+          gh release upload "raw-$FECHA" "raw-$FECHA.tar.gz" --clobber
+          gh release upload warehouse data/warehouse.duckdb --clobber
+
+  # Corre con que el arbol, las preferencias y las tributaciones hayan salido
+  # bien, aunque la serie retrospectiva no. Esos tres son el snapshot; la serie
+  # es un enriquecimiento, y perder el reporte de la semana porque fallo lo
+  # segundo seria desproporcionado. Si falta el crudo de historicos,
+  # `materializar_historicos` no hace nada y no borra lo que ya habia.
+  materializar:
+    name: Materializar, validar y publicar
+    needs: [fecha, base, tributaciones, historicos]
+    if: always() && needs.base.result == 'success' && needs.tributaciones.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -e .
+
+      - name: Restaurar warehouse y crudo
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FECHA: ${{ needs.fecha.outputs.fecha }}
+        run: |
+          mkdir -p data/raw
+          gh release download warehouse --pattern warehouse.duckdb --dir data --clobber
+          gh release download "raw-$FECHA" --pattern "raw-$FECHA.tar.gz" --dir . --clobber
+          tar -xzf "raw-$FECHA.tar.gz" -C data/raw
+          find data/raw -name '._*' -delete
+
+      - name: Verificar el crudo restaurado
+        run: vuce verificar-crudo --date ${{ needs.fecha.outputs.fecha }}
+
+      - name: Contar filas antes de materializar
+        env:
+          FECHA: ${{ needs.fecha.outputs.fecha }}
+        run: python .github/scripts/verificar_warehouse.py
+
+      - name: Materializar el snapshot
+        run: vuce parse --date ${{ needs.fecha.outputs.fecha }}
+
+      - name: Verificar que ninguna tabla haya encogido
+        env:
+          FECHA: ${{ needs.fecha.outputs.fecha }}
+          DECIDIR: "si"
+        run: python .github/scripts/verificar_warehouse.py
+
+      # Se publica el parseo antes de seguir: son 2 h de CPU que no se retoman
+      # a medias, y lo que viene despues puede fallar.
+      - name: Publicar el warehouse materializado
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload warehouse data/warehouse.duckdb --clobber
+
+      # Despues del parseo y no antes: las tuplas pendientes salen de
+      # `tributos`, que para una fecha nueva no existe hasta que se materializa.
+      #
+      # `--clusters importacion` no es opcional. Sin el, los deltas incluyen
+      # toda tupla nunca vista, y eso son las 126.687 de los clusters que
+      # decidimos no recolectar: el job intentaria bajarlas dentro de su propio
+      # presupuesto y se caeria. El tope de minutos es la segunda red: lo que no
+      # entre queda pendiente y lo toma la semana siguiente.
+      - name: Normativa de los cambios de la semana
+        continue-on-error: true
+        env:
+          VUCE_CONTACT_EMAIL: ${{ vars.VUCE_CONTACT_EMAIL }}
+        run: |
+          vuce normativa --date ${{ needs.fecha.outputs.fecha }} \
+            --clusters importacion --max-minutes 45
+
+      - name: Vigencias, correspondencias, exports y reporte
+        run: |
+          FECHA="${{ needs.fecha.outputs.fecha }}"
+          vuce vigencias
+          vuce correspondencias
+          vuce export --date "$FECHA"
+          vuce report --date "$FECHA"
 
       - name: Validar
         id: validar
         continue-on-error: true
-        run: vuce validate ${{ steps.fecha.outputs.valor && format('--date {0}', steps.fecha.outputs.valor) || '' }}
+        run: vuce validate --date ${{ needs.fecha.outputs.fecha }}
 
-      - name: Publicar crudo y warehouse como assets de release
+      - name: Publicar crudo y warehouse
+        if: always()
         env:
           GH_TOKEN: ${{ github.token }}
+          FECHA: ${{ needs.fecha.outputs.fecha }}
         run: |
-          FECHA="${{ steps.fecha.outputs.valor }}"
-          FECHA="${FECHA:-$(date -u +%F)}"
           tar -czf "raw-$FECHA.tar.gz" -C data/raw "$FECHA"
-          gh release create "raw-$FECHA" --title "Crudo $FECHA" --notes "Respuestas crudas del snapshot $FECHA" 2>/dev/null || true
           gh release upload "raw-$FECHA" "raw-$FECHA.tar.gz" --clobber
-          gh release create warehouse --title "Warehouse" --notes "Warehouse DuckDB acumulado" 2>/dev/null || true
           gh release upload warehouse data/warehouse.duckdb --clobber
 
       - name: Commitear reporte y exports
@@ -125,10 +392,13 @@ jobs:
           if git diff --staged --quiet; then
             echo "Sin cambios que commitear"
           else
-            git commit -m "Snapshot $(date -u +%F): reporte y exports"
+            git commit -m "Snapshot ${{ needs.fecha.outputs.fecha }}: reporte y exports"
             git push
           fi
 
+      # Al final y no antes: la validacion informa, no decide. Si da error, lo
+      # descargado y materializado ya quedo publicado y el job falla para que se
+      # vea; abortar antes de publicar seria perder el trabajo ademas del dato.
       - name: Fallar si la validacion dio error
         if: steps.validar.outcome == 'failure'
         run: |

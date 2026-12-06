@@ -28,7 +28,13 @@ import duckdb
 POR_SNAPSHOT = ("snapshots", "tributos", "nomenclador", "preferencias", "intervenciones")
 
 # Tablas que no se particionan por snapshot: se cuentan enteras.
-GLOBALES = ("historicos_nomenclador", "vigencias")
+GLOBALES = (
+    "historicos_nomenclador",
+    "vigencias",
+    "normativa",
+    "posiciones_vigencia",
+    "correspondencias",
+)
 
 ANTES = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "conteos_antes.json"
 
