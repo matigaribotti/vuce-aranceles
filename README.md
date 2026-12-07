@@ -127,15 +127,31 @@ decía 1 h 50 m y son 3 h 32 m.
 |---|---:|---:|---|
 | `tree` | 14.354 | **30 m** | 2026-12-01 |
 | `preferencias` | 21.008 | **44 m** | 2026-12-01 |
-| `tributaciones` | 66.074 | **138 m** | 2026-12-01 |
-| `historicos` | 33.037 | **195 m** | 2026-12-03 |
+| `tributaciones` | 66.074 | **138 m** · 139 m | 2026-12-01 · 2026-12-06 |
+| `historicos` | 33.037 | 195 m · **250 m** | 2026-12-03 · 2026-12-06 |
 | `intervenciones` | 66.074 | **496 m** (8 h 16 m) | 2026-12-05 |
-| `vuce parse` (sin red) | — | **120 m** | 2026-12-05 |
+| `vuce parse` (sin red) | — | **120 m** · 100 m | 2026-12-05 · 2026-12-06 |
 
-El snapshot semanal es el árbol, las preferencias, las tributaciones y la serie
-retrospectiva: **~6 h 30 m de descarga más 2 h de parseo**, que no entran en un
+Donde hay dos cifras, la segunda es la primera corrida completa del semanal.
+Las tributaciones repitieron el tiempo al minuto. **La serie retrospectiva
+tardó 250 m contra los 195 m medidos tres días antes**, un 28% más, con
+reintentos de hasta 8 intentos para una misma request: su presupuesto de 300 m
+quedó con 50 m de margen. No lo subí porque un corte ahí no rompe nada —la
+materialización no depende de este endpoint y lo que falte se reintenta al
+siguiente pase—, pero es el número a vigilar.
+
+El semanal completo del 2026-12-06, de punta a punta: **9 h 24 m**. El árbol y
+las preferencias juntos 74 m, las tributaciones 139 m, la serie retrospectiva
+250 m, y la materialización con validación y publicación 100 m. No entra en un
 job de 6 h y por eso corre en jobs encadenados. Las intervenciones corren
 aparte, el día 1 de cada mes, también en tramos.
+
+> **El cron es best-effort y puede atrasarse horas.** El semanal está
+> programado a las 07:00 UTC del domingo y GitHub lo largó a las 16:09: nueve
+> horas tarde. No rompe nada porque la fecha del snapshot se resuelve cuando el
+> job arranca y no cuando se programó, pero una cadena de nueve horas largada
+> con nueve de atraso termina al día siguiente. No hay que leer la hora de un
+> release como la hora del cron.
 
 Un detalle que importa al estimar: el tiempo de un endpoint **no** es sus
 requests divididas por el techo de velocidad. `historicos` pide 2,4 intentos por

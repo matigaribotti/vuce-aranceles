@@ -82,6 +82,7 @@ jobs:
           VUCE_CONTACT_EMAIL: ${{ vars.VUCE_CONTACT_EMAIL }}
         run: |
           FECHA="${{ steps.resolver.outputs.fecha }}"
+          vuce altas-bajas --date "$FECHA"
           vuce historicos-cobertura --date "$FECHA"
           vuce vigencias
           vuce correspondencias

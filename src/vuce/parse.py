@@ -738,41 +738,74 @@ def _claves_consultadas(paths: SnapshotPaths, endpoint: str) -> set[tuple[str, s
     }
 
 
-def _marcar_altas_bajas(
+def marcar_altas_bajas(
     connection: duckdb.DuckDBPyConnection, snapshot_date: date
-) -> None:
-    """Marca altas contra el snapshot previo y registra las bajas."""
+) -> tuple[int, int]:
+    """Marca altas contra el snapshot previo y registra las bajas.
+
+    Una posicion solo puede darse de baja si en el snapshot previo estaba
+    **viva**. Sin esa condicion la baja se reinscribia en cada snapshot
+    posterior: la consulta leia todas las filas del snapshot previo, incluidas
+    sus propias filas `baja`, y volvia a insertarlas. En el snapshot del
+    2026-12-06 reaparecieron las dos bajas del 2026-12-01, y el reporte anuncio
+    dos bajas en una semana en que no se dio de baja nada. Repetido todas las
+    semanas, cualquier serie de "bajas por periodo" sale inventada.
+
+    La misma condicion hace falta para las altas: una posicion que se dio de
+    baja y despues vuelve tiene que contarse como alta, y comparar contra el
+    snapshot previo sin filtrar sus bajas la dejaba pasar sin marcar.
+
+    Es idempotente: recalcula los eventos del snapshot desde cero, asi que se
+    puede correr suelta sobre un snapshot ya materializado para corregirlo sin
+    reparsear el crudo.
+    """
     previo = connection.execute(
         "SELECT max(fecha_snapshot) FROM nomenclador WHERE fecha_snapshot < ?",
         [snapshot_date],
     ).fetchone()
     if not previo or previo[0] is None:
-        return
+        return (0, 0)
     fecha_previa = previo[0]
 
     connection.execute(
-        """
-        UPDATE nomenclador SET evento = 'alta'
-        WHERE fecha_snapshot = ?
-          AND posicion_sim NOT IN (
-              SELECT posicion_sim FROM nomenclador WHERE fecha_snapshot = ?
-          )
-        """,
-        [snapshot_date, fecha_previa],
+        "DELETE FROM nomenclador WHERE fecha_snapshot = ? AND evento = 'baja'",
+        [snapshot_date],
     )
     connection.execute(
+        "UPDATE nomenclador SET evento = 'vigente' WHERE fecha_snapshot = ?",
+        [snapshot_date],
+    )
+    altas = connection.execute(
         """
-        INSERT INTO nomenclador
-        SELECT ?::DATE, posicion_sim, posicion_ncm8, sufijo, letra_verificadora,
-               capitulo, seccion, descripcion, unidad_medida, unidad_medida_desc,
-               fuente, 'baja'
-        FROM nomenclador
+        UPDATE nomenclador SET evento = 'alta'
         WHERE fecha_snapshot = ?
           AND posicion_sim NOT IN (
               SELECT posicion_sim FROM nomenclador
               WHERE fecha_snapshot = ? AND evento <> 'baja'
           )
         """,
+        [snapshot_date, fecha_previa],
+    ).fetchone()
+    bajas = connection.execute(
+        """
+        INSERT INTO nomenclador
+        SELECT ?::DATE, posicion_sim, posicion_ncm8, sufijo, letra_verificadora,
+               capitulo, seccion, descripcion, unidad_medida, unidad_medida_desc,
+               fuente, 'baja'
+        FROM nomenclador
+        WHERE fecha_snapshot = ? AND evento <> 'baja'
+          AND posicion_sim NOT IN (
+              SELECT posicion_sim FROM nomenclador
+              WHERE fecha_snapshot = ? AND evento <> 'baja'
+          )
+        """,
         [snapshot_date, fecha_previa, snapshot_date],
-    )
+    ).fetchone()
     connection.commit()
+    return (
+        int(altas[0]) if altas else 0,
+        int(bajas[0]) if bajas else 0,
+    )
+
+
+_marcar_altas_bajas = marcar_altas_bajas

@@ -9,6 +9,58 @@ Append-only. Ninguna entrada se reescribe.
 
 ---
 
+## 2026-12-06 (snapshot): primer semanal automático, y la baja que se reinscribía
+
+El primer semanal corrió solo y completo: **9 h 24 m**, los seis jobs en verde,
+cobertura 100% en los cuatro endpoints y cero requests perdidas. Arrancó a las
+16:09 UTC y no a las 07:00 programadas —el cron de GitHub se atrasó nueve
+horas—, lo que no afecta los datos porque la fecha se resuelve cuando el job
+arranca.
+
+### Lo que cambió en la semana
+
+215 posiciones × operación con al menos un cambio de alícuota, casi todas
+**derecho de exportación bajando de 2,62% a 2,25%** (y de 1,75% a 1,50% en
+fertilizantes y abrasivos). Una posición nueva, `3904.22.00.000L`, con derecho
+de importación extrazona del 14%.
+
+**La reconsulta automática de la historia no medida funcionó:** de las 113
+posiciones que en el snapshot del 1 de diciembre contestaron con el cuerpo
+vacío, 112 contestaron esta vez. Queda 1.
+
+### Corrección: las bajas se reinscribían en cada snapshot
+
+El marcado de altas y bajas leía todas las filas del snapshot anterior —sus
+propias filas `baja` incluidas— y volvía a insertarlas. Las dos bajas del 1 de
+diciembre reaparecieron como bajas del 6 de diciembre, y el reporte anunció dos
+bajas en una semana en la que no se dio de baja nada.
+
+Repetido todas las semanas, **una serie de "bajas por período" armada desde
+`nomenclador` habría sido pura invención**: cada posición perdida se contaría de
+nuevo cada siete días. `posiciones_vigencia` no se contaminó —ahí cada posición
+tiene un solo intervalo, con fin el 1 de diciembre—, así que el daño estaba
+acotado a la tabla de eventos.
+
+Ahora una posición solo se da de baja si en el snapshot previo estaba viva. La
+misma condición faltaba para las altas: una posición dada de baja que reaparece
+tiene que contar como alta, y antes pasaba sin marcar. El marcado quedó
+idempotente y expuesto como `vuce altas-bajas`, así que un snapshot ya
+materializado se corrige sin reparsear el crudo.
+
+**Las dos filas incorrectas del 6 de diciembre se eliminaron** y el snapshot
+quedó en 0 altas / 0 bajas, que es lo que corresponde. Es la primera corrección
+de filas ya escritas del proyecto: no fue un dato de la fuente mal leído sino un
+evento derivado mal calculado, y se rehizo con el mismo código que lo genera.
+
+### Corrección: el denominador de `alicuotas_sin_norma` engañaba
+
+El chequeo contaba sobre lo preguntado en el snapshot. En un snapshot de deltas
+eso son 441 tuplas, 439 de ellas la reconsulta de las que nunca trajeron norma,
+así que el reporte decía "439 de 441" —cierto y leído al revés—. Ahora el
+denominador son las alícuotas con norma conocida: **439 de 99.083**.
+
+---
+
 ## 2026-12-06: la normativa de importación, y dos defectos que destapó
 
 ### Backfill completo de la norma fundante

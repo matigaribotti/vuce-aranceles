@@ -200,6 +200,31 @@ def cmd_normativa(args: argparse.Namespace) -> int:
     return asyncio.run(run())
 
 
+def cmd_altas_bajas(args: argparse.Namespace) -> int:
+    """Recalcula los eventos de alta y baja de un snapshot ya materializado.
+
+    Es el pedazo de `vuce parse` que marca altas y bajas, aislado, para poder
+    corregir un snapshot sin volver a parsear el crudo. Lo necesito porque el
+    marcado reinscribia las bajas del snapshot anterior, y arreglar el codigo
+    no corrige las filas ya escritas.
+    """
+    snapshot_date = _fecha(args.date)
+    _configurar_logging(snapshot_date, args.verbose)
+    from vuce.parse import marcar_altas_bajas
+
+    with warehouse.connect() as connection:
+        altas, bajas = marcar_altas_bajas(connection, snapshot_date)
+        conteo = connection.execute(
+            "SELECT evento, count(*) FROM nomenclador WHERE fecha_snapshot = ? "
+            "GROUP BY 1 ORDER BY 1",
+            [snapshot_date],
+        ).fetchall()
+    print(f"{snapshot_date}: {altas:,} altas, {bajas:,} bajas")
+    for evento, n in conteo:
+        print(f"  {evento:<10}{n:>8,}")
+    return 0
+
+
 def cmd_historicos_cobertura(args: argparse.Namespace) -> int:
     """Rearma la serie retrospectiva y su cobertura desde el crudo.
 
@@ -451,6 +476,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Clusters a pedir: 'importacion' o una lista como '3,5,6'. Por defecto todos",
     )
     p.set_defaults(func=cmd_normativa)
+
+    p = sub.add_parser(
+        "altas-bajas",
+        help="Recalcula altas y bajas de un snapshot sin reparsear el crudo",
+    )
+    comun(p)
+    p.set_defaults(func=cmd_altas_bajas)
 
     p = sub.add_parser(
         "historicos-cobertura",

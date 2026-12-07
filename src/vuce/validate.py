@@ -343,9 +343,15 @@ def _alicuotas_sin_norma(
     `normativa` las pierde en silencio, y quien lea el resultado va a pensar
     que esas alicuotas no existen.
 
-    Se cuenta solo sobre lo preguntado: un cluster que nunca se pidio no es una
-    alicuota sin norma, es una alicuota sin medir, y aparece como tal porque no
-    tiene fila en `fetch_log`.
+    El denominador son las alicuotas **con norma conocida**: las que ya tienen
+    fila en `normativa` de cualquier snapshot, mas las que se preguntaron en
+    este. Contar solo lo preguntado en este snapshot daba un numero cierto y
+    enganoso: en el 2026-12-06 los deltas pidieron 441 tuplas, 439 de ellas la
+    reconsulta de las que nunca trajeron norma, y el reporte decia "439 de 441"
+    cuando lo que corresponde leer es 439 de 99.085.
+
+    Un cluster que nunca se pidio no entra en ninguno de los dos lados: no es
+    una alicuota sin norma, es una alicuota sin medir.
     """
     fila = connection.execute(
         """
@@ -358,12 +364,21 @@ def _alicuotas_sin_norma(
                      AND n.operacion = t.operacion AND n.cluster = t.cluster
                  ) AS tiene
           FROM tributos t
-          JOIN fetch_log f
-            ON f.snapshot_date = ? AND f.endpoint = 'normativa'
-           AND f.status IN ('ok', 'permanente')
-           AND f.posicion_sim = t.posicion_definicion || '|' || CAST(t.cluster AS VARCHAR)
-           AND f.operacion = t.operacion
           WHERE t.fecha_snapshot = ? AND t.posicion_definicion <> ''
+            AND (
+              EXISTS (
+                SELECT 1 FROM normativa n2
+                WHERE n2.posicion_definicion = t.posicion_definicion
+                  AND n2.operacion = t.operacion AND n2.cluster = t.cluster
+              )
+              OR EXISTS (
+                SELECT 1 FROM fetch_log f
+                WHERE f.snapshot_date = ? AND f.endpoint = 'normativa'
+                  AND f.status IN ('ok', 'permanente')
+                  AND f.posicion_sim = t.posicion_definicion || '|' || CAST(t.cluster AS VARCHAR)
+                  AND f.operacion = t.operacion
+              )
+            )
         ) p
         """,
         [snapshot_date, snapshot_date],
@@ -377,7 +392,7 @@ def _alicuotas_sin_norma(
                 "alicuotas_sin_norma",
                 OK,
                 "0",
-                f"Las {preguntadas:,} alicuotas preguntadas trajeron su norma",
+                f"Las {preguntadas:,} alicuotas medidas trajeron su norma",
             )
         ]
     return [
@@ -385,8 +400,9 @@ def _alicuotas_sin_norma(
             "alicuotas_sin_norma",
             WARNING,
             str(sin_norma),
-            f"{sin_norma:,} de {preguntadas:,} alicuotas preguntadas volvieron "
-            "sin norma: la fuente contesta pero no publica cual la fundamenta. "
+            f"{sin_norma:,} de {preguntadas:,} alicuotas con norma conocida "
+            "volvieron sin norma: la fuente contesta y no publica cual la "
+            "fundamenta. "
             "**No son tuplas que falte bajar.** Un cruce con `normativa` las "
             "pierde salvo que sea un LEFT JOIN",
         )
