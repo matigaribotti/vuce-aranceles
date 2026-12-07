@@ -19,6 +19,12 @@ on:
       fecha:
         description: "Snapshot sobre el que trabajar. Vacio = el mas reciente del warehouse"
         required: false
+      permitir_encoger:
+        description: "Tablas que pueden perder filas en esta corrida, separadas por coma. Solo para correcciones deliberadas"
+        required: false
+      motivo:
+        description: "Por que esas tablas pueden encoger. Obligatorio si se llena el campo anterior"
+        required: false
 
 concurrency:
   group: vuce-snapshot
@@ -93,6 +99,8 @@ jobs:
         env:
           FECHA: ${{ steps.resolver.outputs.fecha }}
           DECIDIR: "si"
+          ENCOGER_PERMITIDO: ${{ inputs.permitir_encoger }}
+          ENCOGER_MOTIVO: ${{ inputs.motivo }}
         run: python .github/scripts/verificar_warehouse.py
 
       - name: Que quedo en las tablas nuevas

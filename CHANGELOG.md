@@ -52,6 +52,14 @@ quedó en 0 altas / 0 bajas, que es lo que corresponde. Es la primera correcció
 de filas ya escritas del proyecto: no fue un dato de la fuente mal leído sino un
 evento derivado mal calculado, y se rehizo con el mismo código que lo genera.
 
+El primer intento de publicarla **falló, y falló bien**: el guardia que bloquea
+toda publicación en la que una tabla pierda filas vio que `nomenclador` pasaba
+de 33.039 a 33.037 y cortó. Una corrección que borra filas es legítima, pero el
+guardia no puede distinguirla de un accidente. Ahora la excepción se pide
+nombrando la tabla y escribiendo el motivo, que queda en el log de la corrida:
+una tabla que encoge sin que nadie lo previera sigue siendo un error que
+bloquea. No hay interruptor de "ignorar todo".
+
 ### Corrección: el denominador de `alicuotas_sin_norma` engañaba
 
 El chequeo contaba sobre lo preguntado en el snapshot. En un snapshot de deltas

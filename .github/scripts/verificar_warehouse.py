@@ -106,6 +106,29 @@ def main() -> None:
     previos: dict[str, int] = (
         json.loads(ANTES.read_text(encoding="utf-8")) if ANTES.exists() else {}
     )
+    # Una correccion deliberada puede borrar filas, y el guardia no puede
+    # distinguirla de un accidente. La excepcion se pide por tabla y con motivo
+    # escrito: el 2026-12-07 se borraron las dos filas `baja` mal inscriptas del
+    # snapshot 2026-12-06, `nomenclador` encogio de 33.039 a 33.037 y el
+    # guardia volteo la publicacion, que es lo correcto. Lo que no seria
+    # correcto es un interruptor de "ignorar todo": tiene que nombrar la tabla,
+    # asi que una tabla que encoge sin que nadie lo previera sigue siendo error.
+    permitidas = {
+        t.strip()
+        for t in (os.environ.get("ENCOGER_PERMITIDO") or "").split(",")
+        if t.strip()
+    }
+    motivo = (os.environ.get("ENCOGER_MOTIVO") or "").strip()
+    if permitidas and not motivo:
+        print(
+            "::error::Se permitio encoger "
+            + ", ".join(sorted(permitidas))
+            + " sin escribir el motivo. La excepcion necesita quedar en el log"
+        )
+        sys.exit(1)
+    if permitidas:
+        print(f"Encoger permitido en {', '.join(sorted(permitidas))}: {motivo}")
+
     problemas: list[str] = []
     print(f"Conteos despues de rematerializar ({fecha}):")
     for tabla, n in conteos.items():
@@ -118,7 +141,13 @@ def main() -> None:
             marca = f"  {n - previo:+,}"
         print(f"  {tabla:<24}{n:>12,}{marca}")
         if previo is not None and n < previo:
-            problemas.append(f"{tabla} paso de {previo:,} a {n:,} filas")
+            if tabla in permitidas:
+                print(
+                    f"::notice::{tabla} paso de {previo:,} a {n:,} filas, "
+                    f"permitido: {motivo}"
+                )
+            else:
+                problemas.append(f"{tabla} paso de {previo:,} a {n:,} filas")
 
     if not previos:
         print(
