@@ -150,7 +150,14 @@ jobs:
       # posterior, lo parseado tiene que estar guardado ya. Es el mismo error
       # que costo la corrida 47003615257, donde `vuce vigencias` se cayo con las
       # tablas del snapshot recien reconstruidas y sin publicar.
+      #
+      # El mail de contacto va aun en un paso que no consulta la API. `vuce
+      # parse` arma el universo desde el zip de ARCA, y si el crudo restaurado
+      # no lo trajera lo volveria a pedir: ese request tiene que salir
+      # identificado igual que los demas.
       - name: Rematerializar las tablas del snapshot
+        env:
+          VUCE_CONTACT_EMAIL: ${{ vars.VUCE_CONTACT_EMAIL }}
         run: vuce parse --date ${{ inputs.fecha }}
 
       # Red antes de publicar: si la rematerializacion dejo el snapshot con
@@ -189,6 +196,8 @@ jobs:
         run: gh release upload warehouse data/warehouse.duckdb --clobber
 
       - name: Reconstruir vigencias y exportar
+        env:
+          VUCE_CONTACT_EMAIL: ${{ vars.VUCE_CONTACT_EMAIL }}
         run: |
           vuce vigencias
           vuce correspondencias

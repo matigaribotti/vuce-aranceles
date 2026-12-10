@@ -227,6 +227,8 @@ jobs:
         run: gh release upload warehouse data/warehouse.duckdb --clobber
 
       - name: Reconstruir vigencias y exportar
+        env:
+          VUCE_CONTACT_EMAIL: ${{ vars.VUCE_CONTACT_EMAIL }}
         run: |
           vuce vigencias
           vuce correspondencias

@@ -329,7 +329,14 @@ jobs:
           FECHA: ${{ needs.fecha.outputs.fecha }}
         run: python .github/scripts/verificar_warehouse.py
 
+      # El mail de contacto va aun en un paso que no consulta la API. `vuce
+      # parse` arma el universo desde el zip de ARCA, y si el crudo restaurado
+      # no lo trajera lo volveria a pedir: ese request tiene que salir
+      # identificado igual que los demas. `intervenciones.yml` e
+      # `historicos.yml` ya lo llevaban en su paso equivalente; aca faltaba.
       - name: Materializar el snapshot
+        env:
+          VUCE_CONTACT_EMAIL: ${{ vars.VUCE_CONTACT_EMAIL }}
         run: vuce parse --date ${{ needs.fecha.outputs.fecha }}
 
       - name: Verificar que ninguna tabla haya encogido
@@ -362,6 +369,8 @@ jobs:
             --clusters importacion --max-minutes 45
 
       - name: Vigencias, correspondencias, exports y reporte
+        env:
+          VUCE_CONTACT_EMAIL: ${{ vars.VUCE_CONTACT_EMAIL }}
         run: |
           FECHA="${{ needs.fecha.outputs.fecha }}"
           vuce vigencias
