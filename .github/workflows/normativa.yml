@@ -61,9 +61,13 @@ jobs:
       endpoint: normativa
       clusters: ${{ inputs.clusters }}
 
+  # `!cancelled()` para que un tramo que fallo al publicar no se lleve puesta
+  # la cadena entera: sin eso, `needs` sobre un job fallido saltea el siguiente
+  # sin evaluar el `if`, y la decision que el tramo dejo en `seguir` no se
+  # consulta. Esta explicado en detalle en `intervenciones.yml`, donde paso.
   tramo-2:
     needs: tramo-1
-    if: needs.tramo-1.outputs.seguir == 'si'
+    if: ${{ !cancelled() && needs.tramo-1.outputs.seguir == 'si' }}
     uses: ./.github/workflows/descarga-chunk.yml
     with:
       fecha: ${{ inputs.fecha }}
@@ -75,7 +79,7 @@ jobs:
 
   tramo-3:
     needs: tramo-2
-    if: needs.tramo-2.outputs.seguir == 'si'
+    if: ${{ !cancelled() && needs.tramo-2.outputs.seguir == 'si' }}
     uses: ./.github/workflows/descarga-chunk.yml
     with:
       fecha: ${{ inputs.fecha }}
@@ -87,7 +91,7 @@ jobs:
 
   tramo-4:
     needs: tramo-3
-    if: needs.tramo-3.outputs.seguir == 'si'
+    if: ${{ !cancelled() && needs.tramo-3.outputs.seguir == 'si' }}
     uses: ./.github/workflows/descarga-chunk.yml
     with:
       fecha: ${{ inputs.fecha }}
@@ -103,7 +107,7 @@ jobs:
   cerrar:
     needs: [tramo-1, tramo-2, tramo-3, tramo-4]
     if: >
-      always() && (
+      !cancelled() && (
         needs.tramo-1.outputs.completo == 'si' ||
         needs.tramo-2.outputs.completo == 'si' ||
         needs.tramo-3.outputs.completo == 'si' ||

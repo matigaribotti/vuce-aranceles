@@ -94,9 +94,24 @@ jobs:
       tramo: "1 de 4"
       endpoint: intervenciones
 
+  # `!cancelled()` y no el default. Un `needs` sobre un job que fallo saltea el
+  # job siguiente sin siquiera evaluar el `if`, asi que la decision que el tramo
+  # anterior dejo escrita en `seguir` nunca se consultaba. El 2026-12-07 el
+  # tramo 2 de la corrida 47753830677 fallo al publicar, dejo `seguir=si` y los
+  # tramos 3 y 4 se saltearon igual: una subida perdida costo la corrida entera
+  # en lugar de un tramo.
+  #
+  # Dejar seguir un tramo que fallo es seguro porque `seguir` solo llega a 'si'
+  # si el tramo llego hasta el final: lo escribe el ultimo paso, y si el tramo
+  # murio antes (smoke contra un WAF, warehouse que no se restaura, crudo roto)
+  # el output queda en null y `null == 'si'` es falso. Lo peor que puede pasar
+  # es repetir el trabajo de un tramo cuya publicacion no quedo.
+  #
+  # `!cancelled()` y no `always()`: una corrida cancelada a mano no tiene que
+  # seguir encadenando tramos de seis horas.
   tramo-2:
     needs: [fecha, tramo-1]
-    if: needs.tramo-1.outputs.seguir == 'si'
+    if: ${{ !cancelled() && needs.tramo-1.outputs.seguir == 'si' }}
     uses: ./.github/workflows/descarga-chunk.yml
     with:
       fecha: ${{ needs.fecha.outputs.fecha }}
@@ -107,7 +122,7 @@ jobs:
 
   tramo-3:
     needs: [fecha, tramo-2]
-    if: needs.tramo-2.outputs.seguir == 'si'
+    if: ${{ !cancelled() && needs.tramo-2.outputs.seguir == 'si' }}
     uses: ./.github/workflows/descarga-chunk.yml
     with:
       fecha: ${{ needs.fecha.outputs.fecha }}
@@ -118,7 +133,7 @@ jobs:
 
   tramo-4:
     needs: [fecha, tramo-3]
-    if: needs.tramo-3.outputs.seguir == 'si'
+    if: ${{ !cancelled() && needs.tramo-3.outputs.seguir == 'si' }}
     uses: ./.github/workflows/descarga-chunk.yml
     with:
       fecha: ${{ needs.fecha.outputs.fecha }}
@@ -146,7 +161,7 @@ jobs:
   materializar:
     needs: [fecha, tramo-1, tramo-2, tramo-3, tramo-4]
     if: >
-      always() && (
+      !cancelled() && (
         needs.tramo-1.outputs.completo == 'si' ||
         needs.tramo-2.outputs.completo == 'si' ||
         needs.tramo-3.outputs.completo == 'si' ||

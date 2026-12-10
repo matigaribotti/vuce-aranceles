@@ -161,15 +161,46 @@ jobs:
       # camino, lo que entro hasta ese momento igual queda guardado.
       # La condicion es que el crudo restaurado estuviera sano: si no lo
       # estaba, lo que hay en disco no debe sobrescribir el asset bueno.
+      #
+      # Las subidas van con reintentos porque este paso es el unico que hace
+      # permanente el trabajo del tramo, y era el unico eslabon de la cadena
+      # sin red. El 2026-12-07 el tramo 2 de la corrida 47753830677 bajo 5.898
+      # posiciones en una hora y las perdio enteras: `gh release upload`
+      # contesto `release not found` para un release que existia, que el propio
+      # job habia descargado sin problemas veinte pasos antes. Un 404 pasajero
+      # de la API de releases. El tramo quedo en failure y, como `needs` sobre
+      # un job fallido saltea lo que viene, se llevo puesta la corrida completa.
+      #
+      # `--clobber` hace cada intento idempotente: reemplaza el asset en lugar
+      # de rechazarlo por duplicado, asi que repetir una subida que fallo a
+      # medias es seguro.
       - name: Guardar lo descargado
         if: always() && steps.crudo.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          publicar() {
+            local espera intento
+            for intento in 1 2 3 4; do
+              if "$@"; then
+                return 0
+              fi
+              if [ "$intento" -eq 4 ]; then
+                break
+              fi
+              espera=$((10 * 3 ** (intento - 1)))
+              echo "::warning::Fallo la subida (intento $intento de 4)." \
+                   "Reintento en ${espera}s: $*"
+              sleep "$espera"
+            done
+            echo "::error::No se pudo publicar tras 4 intentos: $*"
+            return 1
+          }
+
           tar -czf "raw-${{ inputs.fecha }}.tar.gz" -C data/raw "${{ inputs.fecha }}"
-          gh release upload "raw-${{ inputs.fecha }}" \
+          publicar gh release upload "raw-${{ inputs.fecha }}" \
             "raw-${{ inputs.fecha }}.tar.gz" --clobber
-          gh release upload warehouse data/warehouse.duckdb --clobber
+          publicar gh release upload warehouse data/warehouse.duckdb --clobber
 
       # Se calcula despues de publicar, para que el numero que encadena el
       # tramo siguiente describa un estado que ya esta guardado.
